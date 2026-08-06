@@ -1,4 +1,5 @@
 import os, sys, threading, queue, time, json, re, random, locale
+from pathlib import Path
 os.environ.setdefault('GA_LANG', 'zh' if any(k in (locale.getlocale()[0] or '').lower() for k in ('zh', 'chinese')) else 'en')
 if sys.stdout is None: sys.stdout = open(os.devnull, "w")
 elif hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(errors='replace')
@@ -8,6 +9,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from llmcore import reload_runtime_config, ToolClient, MixinSession, NativeToolClient, NativeClaudeSession, NativeOAISession, resolve_client
 from agent_loop import agent_runner_loop
+from codex_runtime import CodexRuntime, CodexRuntimeSettings, configured_runtime
 try:
     from plugins.hooks import discover_and_load; discover_and_load()
 except Exception: pass
@@ -152,6 +154,15 @@ def get_system_prompt():
 class GenericAgent:
     def __init__(self):
         os.makedirs(os.path.join(script_dir, 'temp'), exist_ok=True)
+        self.runtime_name = configured_runtime(Path(script_dir))
+        self.codex_runtime = None
+        if self.runtime_name == 'codex':
+            self.codex_runtime = CodexRuntime(
+                Path(script_dir),
+                CodexRuntimeSettings.from_project_config(Path(script_dir)),
+            )
+        elif self.runtime_name != 'legacy':
+            raise ValueError(f"未知 agent runtime: {self.runtime_name}")
         self.lock = threading.Lock()
         self.task_dir = None
         self.history = []; self.handler = None; 
@@ -207,6 +218,8 @@ class GenericAgent:
         if not self.is_running: return
         print('Abort current task...')
         self.stop_sig = True
+        if self.codex_runtime is not None:
+            self.codex_runtime.abort()
         if self.handler is not None: self.handler.code_stop_signal.append(1)
             
     def put_task(self, query, source="user", images=None):
@@ -234,6 +247,7 @@ class GenericAgent:
         while True:
             task = self.task_queue.get()
             raw_query, source, display_queue = task["query"], task["source"], task["output"]
+            images = task.get("images") or []
             raw_query = self._handle_slash_cmd(raw_query, display_queue)
             if raw_query is None:
                 self.task_queue.task_done(); continue
@@ -271,8 +285,11 @@ class GenericAgent:
                 if ps > 0: handler.working['key_info'] += f'\n[SYSTEM] 此为 {ps} 个对话前设置的key_info，若已在新任务，先更新或清除工作记忆。\n'
             self.handler = handler  # although new handler, the **full** history is in llmclient, so it is full history!
             self.llmclient.log_path = self.log_path
-            gen = agent_runner_loop(self.llmclient, sys_prompt, raw_query, handler, TOOLS_SCHEMA, 
-                                    max_turns=1000, verbose=self.verbose, yield_info=True)
+            if self.runtime_name == 'codex':
+                gen = self.codex_runtime.run(sys_prompt, raw_query, images=images)
+            else:
+                gen = agent_runner_loop(self.llmclient, sys_prompt, raw_query, handler, TOOLS_SCHEMA,
+                                        max_turns=1000, verbose=self.verbose, yield_info=True)
             try:
                 full_resp = ""; last_pos = 0; curr_turn = 0; turn_resps = []
                 for chunk in gen:
@@ -290,7 +307,10 @@ class GenericAgent:
                 #if '</summary>' in full_resp: full_resp = full_resp.replace('</summary>', '</summary>\n\n')
                 #if '</file_content>' in full_resp: full_resp = re.sub(r'<file_content>\s*(.*?)\s*</file_content>', r'\n````\n<file_content>\n\1\n</file_content>\n````', full_resp, flags=re.DOTALL)                
                 display_queue.put({'done': full_resp, 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
-                self.history = handler.history_info
+                if self.runtime_name == 'codex':
+                    self.history.append(f"[Agent] {smart_format(full_resp, max_str_len=300)}")
+                else:
+                    self.history = handler.history_info
             except Exception as e:
                 print(f"Backend Error: {format_error(e)}")
                 display_queue.put({'done': full_resp + f'\n```\n{format_error(e)}\n```', 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
@@ -315,8 +335,11 @@ if __name__ == '__main__':
     parser.add_argument('--no-studio', action='store_true', help='交互模式下不启动本地 Studio 网页')
     parser.add_argument('--open-studio', action='store_true', help='启动后自动在浏览器打开 Studio')
     parser.add_argument('--studio-port', type=int, default=8764, help='Studio 本地端口，默认 8764')
+    parser.add_argument('--runtime', choices=['legacy', 'codex'], help='Agent runtime；默认读取配置')
     args, _unknown = parser.parse_known_args()
     _reflect_args = dict(zip([k.lstrip('-') for k in _unknown[::2]], _unknown[1::2])) if _unknown else {}
+    if args.runtime:
+        os.environ['VIBEFILMING_AGENT_RUNTIME'] = args.runtime
 
     if args.task and not args.nobg:
         import subprocess, platform

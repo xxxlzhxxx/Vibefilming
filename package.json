@@ -1,0 +1,11 @@
+{
+  "name": "vibefilming-codex-runtime",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@openai/codex-sdk": "^0.146.0"
+  }
+}
