@@ -156,6 +156,50 @@ python3 agentmain.py
 
 > 🎵 **想自动配 BGM？** 选填 `volc.ak / volc.sk`（火山 BigMusic），不填也能跑完整流程。
 
+### 可选：Codex SDK Agent Runtime
+
+默认使用原有 Python Agent Loop。要试用 Codex SDK runtime，先安装 Node.js 18+ 和项目依赖：
+
+```bash
+npm install
+python3 agentmain.py --runtime codex
+```
+
+也可以在 `vibefilming.config.json` 中持久化选择：
+
+```json
+{
+  "agent": {
+    "runtime": "codex",
+    "codex": {
+      "reasoning_effort": "medium",
+      "sandbox_mode": "workspace-write"
+    }
+  }
+}
+```
+
+Codex 默认复用 `ark.api_key`、`ark.api_base` 和 `ark.models.text`，无需重复配置。它负责通用推理和多轮决策，实际影视操作仍调用 `film/tools.py`，因此项目状态、技能库、Studio 画布和已有产物结构保持不变。
+
+`workspace-write` 是推荐的默认沙箱。在已经运行于外层 macOS 沙箱的环境中，嵌套 `sandbox-exec` 可能报 `Operation not permitted`；仅在受信任的隔离环境中，可临时设置 `VIBEFILMING_CODEX_SANDBOX_MODE=danger-full-access` 做兼容性测试。使用 Ark endpoint 时，Codex 可能先打印 WebSocket 404，再自动回退到 HTTPS Responses；后续请求成功时该警告不影响结果。
+
+### Token 与成本统计
+
+所有云端模型调用会写入项目目录的 `logs/model_calls.jsonl`。可以直接统计输入、输出、缓存 token，并按火山官网刊例价估算人民币成本：
+
+```bash
+# 统计所有项目的 token 与成本
+python3 scripts/model_usage_summary.py
+
+# 统计单个项目
+python3 scripts/model_usage_summary.py --project-id p20260805_xxx
+
+# 写回单项目汇总到 logs/token_usage_summary.json 和 manifest.budget
+python3 scripts/model_usage_summary.py --project-id p20260805_xxx --write-back
+```
+
+Agent 内也可以调用 `model_usage_summary` 工具查询当前项目、指定项目或全部项目。文本 / VLM 按输入、输出、缓存命中 token 分档计价；Seedance 在日志没有 API usage 时按官网公式估算视频 token；Seedream 按图像模型每次调用刊例价估算。最终出账仍以火山控制台为准。
+
 ---
 
 ## 🧠 凭什么它能「自主」
