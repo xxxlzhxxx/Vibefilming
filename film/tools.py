@@ -14,6 +14,7 @@ from typing import Optional
 from agent_loop import StepOutcome
 from . import workspace as ws
 from . import film_sdk as sdk
+from . import usage_stats
 
 
 # ============== 通用包装：把 SDK 函数变成 do_xxx ==============
@@ -250,6 +251,27 @@ def _workflow_canvas(handler, args):
         "canvas": workflow_canvas.canvas_launch_hint(project_dir),
         "stats": graph["stats"],
     }
+
+
+@film_tool(
+    name="model_usage_summary",
+    desc="统计模型调用 token 用量：扫描 logs/model_calls.jsonl，汇总输入、输出、缓存命中、缓存写入/读取 token。可统计当前项目、指定项目或全部项目。",
+    params={
+        "project_id": {"type": str, "description": "[可选] 项目 id；不传默认当前活跃项目", "default": ""},
+        "all_projects": {"type": bool, "description": "是否统计 projects/ 下所有项目；true 时忽略 project_id", "default": False},
+        "write_back": {"type": bool, "description": "单项目统计时是否写入 logs/token_usage_summary.json 并更新 manifest.budget.token_usage", "default": True},
+    },
+)
+def _model_usage_summary(handler, args):
+    if bool(args.get("all_projects")):
+        return usage_stats.summarize_projects()
+
+    pid = (args.get("project_id") or _active_pid(handler) or "").strip()
+    if not pid:
+        raise RuntimeError("尚无活跃项目，请传 project_id 或先调用 project_open/project_create")
+    if bool(args.get("write_back", True)):
+        return usage_stats.write_project_summary(pid)
+    return usage_stats.summarize_project(pid)
 
 
 # ============== 视觉生成 ==============

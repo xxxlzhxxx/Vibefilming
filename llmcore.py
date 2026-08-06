@@ -483,6 +483,9 @@ def _log_llm_api_call(sess, url, payload, *, status_code=None, response_body=Non
             "attempt": attempt,
             "duration_ms": int((time.time() - started_at) * 1000),
         }
+        usage = _get_usage_tracking()
+        if usage:
+            detail["usage"] = usage
         if error:
             detail["error"] = str(error)
         ws.log_model_call(
