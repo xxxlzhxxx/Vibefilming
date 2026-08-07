@@ -351,6 +351,73 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertIn("job.result?.skipped", html)
         self.assertNotIn("secret-sentinel-must-not-render", html)
 
+    def test_loading_canvas_polls_project_job_and_replaces_on_success(self):
+        from film import interactive_story_canvas as canvas
+
+        html = canvas.render_story_canvas_loading(
+            "loading_project",
+            "game_abc123",
+            {
+                "job_id": "game_abc123",
+                "project_id": "loading_project",
+                "status": "running",
+                "progress": 42,
+                "message": "正在设计剧情分支",
+                "stages": {},
+                "events": [],
+            },
+        )
+
+        self.assertIn("正在生成剧情画布", html)
+        self.assertIn("/api/jobs/game_abc123", html)
+        self.assertIn('expectedProjectId = "loading_project"', html)
+        self.assertIn("window.location.replace", html)
+        self.assertIn("公共设定", html)
+        self.assertIn("剧情节点", html)
+
+    def test_story_canvas_job_rejects_project_mismatch(self):
+        from http.server import ThreadingHTTPServer
+        from film import interactive_runtime
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                interactive_runtime._write_job({
+                    "job_id": "game_wrong",
+                    "project_id": "another_project",
+                    "status": "running",
+                    "stages": {},
+                    "events": [],
+                })
+                server = ThreadingHTTPServer(
+                    ("127.0.0.1", 0),
+                    interactive_runtime.InteractiveRuntimeHandler,
+                )
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1",
+                    server.server_port,
+                    timeout=5,
+                )
+                try:
+                    connection.request(
+                        "GET",
+                        "/project/loading_project/story_canvas.html?job=game_wrong",
+                    )
+                    response = connection.getresponse()
+                    body = response.read().decode("utf-8")
+                finally:
+                    connection.close()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
+
+        self.assertEqual(400, response.status)
+        self.assertIn("任务与项目不匹配", body)
+        self.assertNotIn("another_project", body)
+
     def test_rendered_canvas_keeps_unicode_project_id_for_play_handoff(self):
         from film import interactive_story_canvas as canvas
         from film import workspace as ws

@@ -12,7 +12,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -36,6 +36,12 @@ _JOB_STAGES = ("project", "template", "codex", "playtest", "canvas", "assets")
 def _job_path(job_id: str) -> Path:
     from . import workspace as ws
 
+    if (
+        not job_id
+        or not job_id.startswith("game_")
+        or any(not (char.isalnum() or char in {"_", "-"}) for char in job_id)
+    ):
+        raise ValueError("无效任务 ID")
     root = ws.PROJECTS_ROOT / _JOB_ROOT_NAME
     root.mkdir(parents=True, exist_ok=True)
     return root / f"{job_id}.json"
@@ -790,6 +796,8 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
                 self._send_json(job)
             except FileNotFoundError as exc:
                 self._send_json({"error": str(exc)}, 404)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 500)
             return
@@ -831,7 +839,28 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
                 try:
                     from . import interactive_story_canvas
 
-                    self._send_html(interactive_story_canvas.render_story_canvas(unquote(parts[0])))
+                    project_id = unquote(parts[0])
+                    job_id = (parse_qs(parsed.query).get("job") or [""])[0]
+                    if job_id:
+                        job = _read_job(job_id)
+                        if job.get("project_id") != project_id:
+                            self._send_json({"error": "任务与项目不匹配"}, 400)
+                            return
+                        if job.get("status") == "succeeded" and not interactive_story_canvas.story_canvas_ready(project_id):
+                            job = {
+                                **job,
+                                "status": "failed",
+                                "error": "任务已结束，但剧情画布文件不完整。请返回首页重新生成。",
+                            }
+                        self._send_html(
+                            interactive_story_canvas.render_story_canvas_loading(
+                                project_id,
+                                job_id,
+                                job,
+                            )
+                        )
+                        return
+                    self._send_html(interactive_story_canvas.render_story_canvas(project_id))
                 except FileNotFoundError as exc:
                     self._send_json({"error": str(exc)}, 404)
                 except ValueError as exc:

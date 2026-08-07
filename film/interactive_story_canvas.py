@@ -863,6 +863,268 @@ def start_asset_job(
     return dict(job)
 
 
+def story_canvas_ready(project_id: str) -> bool:
+    project_dir = ws.project_path(project_id)
+    required_files = (
+        "manifest.json",
+        "drama_bible.json",
+        "story_graph.json",
+        "asset_manifest.json",
+    )
+    return project_dir.is_dir() and all(
+        (project_dir / filename).is_file()
+        for filename in required_files
+    )
+
+
+def render_story_canvas_loading(
+    project_id: str,
+    job_id: str,
+    job: dict[str, Any],
+) -> str:
+    encoded_job_id = quote(job_id, safe="")
+    encoded_project_id = quote(project_id, safe="")
+    expected_project_json = json.dumps(project_id, ensure_ascii=False).replace("</", "<\\/")
+    initial_job_json = json.dumps(job, ensure_ascii=False).replace("</", "<\\/")
+    template = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>正在生成剧情画布</title>
+  <style>
+    :root {
+      --bg: #f4f5f6;
+      --surface: #ffffff;
+      --soft: #f8f9fa;
+      --line: #dfe3e7;
+      --line-strong: #c8ced5;
+      --text: #202326;
+      --muted: #747b83;
+      --cyan: #1699b8;
+      --orange: #e96f3d;
+      --green: #16865b;
+      --red: #bc3e3e;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+    body { background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, "PingFang SC", sans-serif; letter-spacing: 0; }
+    button { font: inherit; letter-spacing: 0; cursor: pointer; }
+    .topbar {
+      height: 58px; display: flex; align-items: center; gap: 18px; padding: 0 16px;
+      border-bottom: 1px solid var(--line); background: var(--surface);
+    }
+    .brand { min-width: 224px; }
+    .brand strong { display: block; font-size: 14px; }
+    .brand span { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; }
+    .progress-copy { flex: 1; min-width: 180px; }
+    .progress-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; }
+    .progress-row span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .progress-track { height: 5px; margin-top: 7px; border-radius: 3px; overflow: hidden; background: #e8ebee; }
+    .progress-bar { width: 0; height: 100%; background: var(--cyan); transition: width .28s ease; }
+    .status-pill { flex: none; min-width: 72px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; color: #087a94; background: #eff9fb; text-align: center; font-size: 11px; font-weight: 750; }
+    .workspace { height: calc(100vh - 58px); display: grid; grid-template-columns: 258px minmax(0, 1fr) 286px; }
+    .sidebar, .activity { min-width: 0; overflow: auto; background: var(--surface); }
+    .sidebar { border-right: 1px solid var(--line); }
+    .activity { border-left: 1px solid var(--line); }
+    .side-section { padding: 15px 14px; border-bottom: 1px solid var(--line); }
+    .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 11px; }
+    .section-head h2 { margin: 0; font-size: 13px; }
+    .section-head span { color: var(--muted); font-size: 11px; }
+    .setting-row { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 9px; padding: 9px 0; border-top: 1px solid #edf0f2; }
+    .setting-row:first-of-type { border-top: 0; }
+    .setting-preview { width: 38px; height: 38px; border: 1px solid var(--line); border-radius: 5px; background: #edf0f2; animation: pulse 1.4s ease-in-out infinite; }
+    .setting-copy b { display: block; font-size: 12px; }
+    .setting-copy small { display: block; margin-top: 5px; color: var(--muted); font-size: 10px; line-height: 1.35; }
+    .canvas { position: relative; overflow: auto; background-color: #f6f7f8; background-image: radial-gradient(#cfd5da 1px, transparent 1px); background-size: 18px 18px; }
+    .canvas-head { position: sticky; top: 12px; z-index: 5; width: max-content; margin: 12px auto 0; padding: 8px 11px; border: 1px solid var(--line); border-radius: 6px; background: rgba(255,255,255,.94); color: var(--muted); font-size: 11px; }
+    .tree { position: relative; width: 1050px; height: 650px; margin: 0 auto; }
+    .tree svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .tree path { fill: none; stroke: #a9cfd8; stroke-width: 2; stroke-dasharray: 5 5; }
+    .node { position: absolute; width: 216px; height: 154px; padding: 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); box-shadow: 0 7px 20px rgba(32,35,38,.06); }
+    .node.opening { left: 70px; top: 230px; }
+    .node.branch-a { left: 410px; top: 105px; }
+    .node.branch-b { left: 410px; top: 360px; }
+    .node.end-a { left: 760px; top: 72px; }
+    .node.end-b { left: 760px; top: 393px; }
+    .node-title { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; font-weight: 750; }
+    .node-title span:last-child { color: var(--muted); font-weight: 500; }
+    .node-media { height: 82px; margin-top: 8px; border: 1px solid #e5e8eb; border-radius: 4px; background: #edf0f2; animation: pulse 1.4s ease-in-out infinite; }
+    .node-status { margin-top: 8px; color: var(--muted); font-size: 10px; }
+    .activity h2 { margin: 0; font-size: 13px; }
+    .stage-list, .event-list { list-style: none; margin: 0; padding: 0; }
+    .stage-item { display: grid; grid-template-columns: 8px minmax(0, 1fr); gap: 9px; padding: 10px 0; border-top: 1px solid #edf0f2; }
+    .stage-item:first-child { border-top: 0; }
+    .stage-dot { width: 8px; height: 8px; margin-top: 4px; border-radius: 50%; background: #cfd5da; }
+    .stage-item.running .stage-dot { background: var(--cyan); animation: pulse .9s ease-in-out infinite; }
+    .stage-item.done .stage-dot { background: var(--green); }
+    .stage-item.failed .stage-dot { background: var(--red); }
+    .stage-item b { display: block; font-size: 11px; }
+    .stage-item small { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; line-height: 1.4; }
+    .event { padding: 7px 0; border-top: 1px solid #edf0f2; color: var(--muted); font-size: 10px; line-height: 1.45; }
+    .event:first-child { border-top: 0; }
+    .error-box { display: none; margin: 14px; padding: 12px; border: 1px solid #e9b7b7; border-radius: 6px; background: #fff6f6; color: #8f2e2e; font-size: 11px; line-height: 1.55; }
+    .error-box.visible { display: block; }
+    .error-actions { display: flex; gap: 7px; margin-top: 10px; }
+    .error-actions button, .error-actions a { min-height: 30px; display: inline-flex; align-items: center; padding: 0 9px; border: 1px solid #d7a2a2; border-radius: 5px; background: #fff; color: #7e2929; text-decoration: none; font-size: 10px; font-weight: 700; }
+    @keyframes pulse { 0%, 100% { opacity: .48; } 50% { opacity: 1; } }
+    @media (max-width: 980px) {
+      .workspace { grid-template-columns: 220px minmax(0, 1fr); }
+      .activity { display: none; }
+    }
+    @media (max-width: 680px) {
+      .topbar { height: auto; min-height: 72px; flex-wrap: wrap; padding: 10px 12px; }
+      .brand { min-width: 160px; }
+      .progress-copy { order: 3; flex-basis: 100%; }
+      .workspace { height: calc(100vh - 102px); grid-template-columns: minmax(0, 1fr); }
+      .sidebar { display: none; }
+      .tree { margin-left: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <strong>正在生成剧情画布</strong>
+      <span id="project-label">__PROJECT_LABEL__</span>
+    </div>
+    <div class="progress-copy">
+      <div class="progress-row"><span id="message">正在理解你的创作意图</span><b id="percent">0%</b></div>
+      <div class="progress-track"><div id="progress" class="progress-bar"></div></div>
+    </div>
+    <div id="status" class="status-pill">排队中</div>
+  </header>
+  <main class="workspace">
+    <aside class="sidebar">
+      <section class="side-section">
+        <div class="section-head"><h2>公共设定</h2><span>生成剧本后确认</span></div>
+        <div class="setting-row"><div class="setting-preview"></div><div class="setting-copy"><b>角色设定</b><small>身份、造型与服装连续性</small></div></div>
+        <div class="setting-row"><div class="setting-preview"></div><div class="setting-copy"><b>场景设定</b><small>空间、光线与关键陈设</small></div></div>
+        <div class="setting-row"><div class="setting-preview"></div><div class="setting-copy"><b>关键道具</b><small>轮廓、材质与识别细节</small></div></div>
+        <div class="setting-row"><div class="setting-preview"></div><div class="setting-copy"><b>视觉风格</b><small>统一色彩和镜头质感</small></div></div>
+      </section>
+      <section class="side-section">
+        <div class="section-head"><h2>生成顺序</h2><span>保持连续性</span></div>
+        <div class="setting-copy"><small>先完成公共素材设定，再为每个剧情节点分别生成场景图与视频。</small></div>
+      </section>
+    </aside>
+    <section class="canvas" aria-label="剧情树加载中">
+      <div class="canvas-head">剧情节点和分支正在生成，完成后可在画布中逐段制作素材</div>
+      <div class="tree">
+        <svg viewBox="0 0 1050 650" aria-hidden="true">
+          <path d="M286 307 C350 307 345 182 410 182"></path>
+          <path d="M286 307 C350 307 345 437 410 437"></path>
+          <path d="M626 182 C690 182 695 149 760 149"></path>
+          <path d="M626 437 C690 437 695 470 760 470"></path>
+        </svg>
+        <article class="node opening"><div class="node-title"><span>开场节点</span><span>生成中</span></div><div class="node-media"></div><div class="node-status">理解人物、冲突与目标</div></article>
+        <article class="node branch-a"><div class="node-title"><span>剧情分支 A</span><span>等待</span></div><div class="node-media"></div><div class="node-status">选择将连接到下一段剧情</div></article>
+        <article class="node branch-b"><div class="node-title"><span>剧情分支 B</span><span>等待</span></div><div class="node-media"></div><div class="node-status">选择将改变变量与结局</div></article>
+        <article class="node end-a"><div class="node-title"><span>结局节点</span><span>等待</span></div><div class="node-media"></div><div class="node-status">检查路径完整性</div></article>
+        <article class="node end-b"><div class="node-title"><span>结局节点</span><span>等待</span></div><div class="node-media"></div><div class="node-status">检查分支可达性</div></article>
+      </div>
+    </section>
+    <aside class="activity">
+      <section class="side-section"><div class="section-head"><h2>生成阶段</h2><span id="stage-count">0 / 6</span></div><ul id="stages" class="stage-list"></ul></section>
+      <section class="side-section"><div class="section-head"><h2>任务日志</h2><span>自动更新</span></div><ul id="events" class="event-list"></ul></section>
+      <div id="error" class="error-box"><strong>画布生成未完成</strong><div id="error-message"></div><div class="error-actions"><button id="retry" type="button">重新检查</button><a href="/">返回创作首页</a></div></div>
+    </aside>
+  </main>
+  <script>
+    const expectedProjectId = __EXPECTED_PROJECT_ID__;
+    const initialJob = __INITIAL_JOB__;
+    const jobUrl = "/api/jobs/__JOB_ID__";
+    const fullCanvasUrl = "/project/__PROJECT_ID__/story_canvas.html";
+    const stageOrder = ["project", "template", "codex", "playtest", "canvas", "assets"];
+    const stageLabels = {
+      project: "创建项目", template: "锁定互动剧模板", codex: "生成树状分支剧本",
+      playtest: "检查分支与结局", canvas: "组装剧情画布", assets: "准备素材工作流"
+    };
+    let pollTimer = 0;
+
+    function stageProgress(job) {
+      if (Number.isFinite(Number(job.progress))) return Math.max(0, Math.min(100, Number(job.progress)));
+      const done = stageOrder.filter(key => job.stages?.[key]?.status === "done").length;
+      return Math.round(done / stageOrder.length * 100);
+    }
+    function latestMessage(job) {
+      const latestEvent = (job.events || []).at(-1);
+      if (latestEvent?.message) return latestEvent.message;
+      const active = stageOrder.map(key => job.stages?.[key]).find(stage => stage?.status === "running");
+      return active?.message || (job.status === "queued" ? "任务已排队，正在启动" : "正在生成剧情结构");
+    }
+    function setFailure(message) {
+      document.getElementById("status").textContent = "需要处理";
+      document.getElementById("status").style.color = "var(--red)";
+      document.getElementById("error-message").textContent = message || "生成失败，请检查任务日志后重试。";
+      document.getElementById("error").classList.add("visible");
+    }
+    function renderJob(job) {
+      if (job.project_id && job.project_id !== expectedProjectId) {
+        setFailure("任务与当前项目不匹配，已停止读取任务状态。");
+        return false;
+      }
+      const progress = stageProgress(job);
+      document.getElementById("percent").textContent = `${progress}%`;
+      document.getElementById("progress").style.width = `${progress}%`;
+      document.getElementById("message").textContent = latestMessage(job);
+      const statusLabels = {queued: "排队中", running: "生成中", succeeded: "已完成", failed: "生成失败"};
+      document.getElementById("status").textContent = statusLabels[job.status] || job.status || "生成中";
+      const done = stageOrder.filter(key => job.stages?.[key]?.status === "done").length;
+      document.getElementById("stage-count").textContent = `${done} / ${stageOrder.length}`;
+      document.getElementById("stages").replaceChildren(...stageOrder.map(key => {
+        const state = job.stages?.[key] || {};
+        const item = document.createElement("li");
+        item.className = `stage-item ${state.status || "pending"}`;
+        const dot = document.createElement("span"); dot.className = "stage-dot";
+        const copy = document.createElement("div");
+        const title = document.createElement("b"); title.textContent = stageLabels[key];
+        const detail = document.createElement("small"); detail.textContent = state.message || "等待开始";
+        copy.append(title, detail); item.append(dot, copy); return item;
+      }));
+      const events = (job.events || []).slice(-8).reverse();
+      document.getElementById("events").replaceChildren(...(events.length ? events : [{at: "", message: "任务已创建"}]).map(event => {
+        const item = document.createElement("li"); item.className = "event";
+        item.textContent = [event.at, event.message].filter(Boolean).join(" · "); return item;
+      }));
+      if (job.status === "failed") {
+        setFailure(job.error);
+        return false;
+      }
+      if (job.status === "succeeded") {
+        window.location.replace(fullCanvasUrl);
+        return false;
+      }
+      return true;
+    }
+    async function poll() {
+      window.clearTimeout(pollTimer);
+      try {
+        const response = await fetch(`${jobUrl}?ts=${Date.now()}`, {cache: "no-store"});
+        const job = await response.json();
+        if (!response.ok) throw new Error(job.error || "无法读取生成任务");
+        if (renderJob(job)) pollTimer = window.setTimeout(poll, 1200);
+      } catch (error) {
+        setFailure(error.message || String(error));
+      }
+    }
+    document.getElementById("retry").addEventListener("click", () => {
+      document.getElementById("error").classList.remove("visible");
+      poll();
+    });
+    if (renderJob(initialJob)) pollTimer = window.setTimeout(poll, 500);
+  </script>
+</body>
+</html>"""
+    return (
+        template.replace("__PROJECT_LABEL__", escape(project_id))
+        .replace("__EXPECTED_PROJECT_ID__", expected_project_json)
+        .replace("__INITIAL_JOB__", initial_job_json)
+        .replace("__JOB_ID__", encoded_job_id)
+        .replace("__PROJECT_ID__", encoded_project_id)
+    )
+
+
 def render_story_canvas(project_id: str) -> str:
     project_dir = ws.project_dir(project_id)
     if not project_dir.is_dir():
