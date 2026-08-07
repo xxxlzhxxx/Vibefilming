@@ -125,6 +125,45 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         common_kinds = {item["kind"] for item in payload["common_assets"]}
         self.assertEqual({"character", "location", "prop", "style"}, common_kinds)
 
+    def test_canvas_normalizes_codex_bible_aliases_and_recurring_props(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            bible_path = project_dir / "drama_bible.json"
+            bible = json.loads(bible_path.read_text(encoding="utf-8"))
+            bible["character_bible"] = {
+                "侦探": {"appearance": "深色风衣，银色胸针"},
+            }
+            bible["location_bible"] = {
+                "旧火车站": "雨夜封闭的旧火车站",
+            }
+            bible.pop("characters", None)
+            bible.pop("locations", None)
+            bible.pop("props", None)
+            bible_path.write_text(json.dumps(bible, ensure_ascii=False), encoding="utf-8")
+
+            story_path = project_dir / "story_graph.json"
+            story = json.loads(story_path.read_text(encoding="utf-8"))
+            for node in story["nodes"].values():
+                node["asset_requirements"]["continuity_refs"] = [
+                    "侦探深色风衣",
+                    "旧火车站",
+                    "烧焦车票",
+                ]
+            story_path.write_text(json.dumps(story, ensure_ascii=False), encoding="utf-8")
+
+            payload = canvas.build_canvas_payload(project_dir, project_id="canvas_project")
+
+        common = {item["id"]: item for item in payload["common_assets"]}
+        self.assertIn("character:侦探", common)
+        self.assertIn("location:旧火车站", common)
+        self.assertIn("prop:烧焦车票", common)
+        opening = next(node for node in payload["nodes"] if node["id"] == "opening")
+        self.assertIn("character:侦探", opening["asset"]["reference_assets"])
+        self.assertEqual({"侦探"}, set(payload["public_settings"]["characters"]))
+        self.assertEqual({"旧火车站"}, set(payload["public_settings"]["locations"]))
+
     def test_atomic_json_writes_do_not_share_a_temporary_file(self):
         from film import interactive_story_canvas as canvas
 
@@ -247,6 +286,115 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertEqual({}, node_asset["video_job"])
         self.assertEqual("image_ready", node_asset["status"])
 
+    def test_regenerating_common_asset_invalidates_dependent_node_media(self):
+        from film import interactive_story_canvas as canvas
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def fake_submit(prompt, **kwargs):
+            return {"task_id": "video-task-common-refresh"}
+
+        def fake_wait(task_id, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.run_asset_action(project_dir, "node_image", node_id="right_path", image_generator=fake_image)
+            canvas.run_asset_action(
+                project_dir,
+                "node_video",
+                node_id="right_path",
+                video_submitter=fake_submit,
+                video_waiter=fake_wait,
+            )
+            canvas.run_asset_action(
+                project_dir,
+                "common",
+                common_asset_id="character:detective",
+                image_generator=fake_image,
+            )
+            node_asset = json.loads(
+                (project_dir / "asset_manifest.json").read_text(encoding="utf-8")
+            )["nodes"]["right_path"]
+
+        self.assertEqual("", node_asset["poster"])
+        self.assertEqual("", node_asset["video"])
+        self.assertEqual("pending", node_asset["status"])
+        self.assertEqual({}, node_asset["image_job"])
+        self.assertEqual({}, node_asset["video_job"])
+
+    def test_reference_assets_are_recomputed_with_only_the_best_match(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            bible_path = project_dir / "drama_bible.json"
+            bible = json.loads(bible_path.read_text(encoding="utf-8"))
+            bible["characters"] = {"station_master": "wears a navy uniform"}
+            bible["locations"] = {"station": "an abandoned station"}
+            bible_path.write_text(json.dumps(bible), encoding="utf-8")
+            story_path = project_dir / "story_graph.json"
+            story = json.loads(story_path.read_text(encoding="utf-8"))
+            story["nodes"]["opening"]["asset_requirements"]["continuity_refs"] = ["station"]
+            story_path.write_text(json.dumps(story), encoding="utf-8")
+            assets_path = project_dir / "asset_manifest.json"
+            assets = json.loads(assets_path.read_text(encoding="utf-8"))
+            assets["nodes"]["opening"]["reference_assets"] = ["character:removed"]
+            assets_path.write_text(json.dumps(assets), encoding="utf-8")
+
+            normalized = canvas.ensure_asset_manifest(project_dir)
+
+        references = normalized["nodes"]["opening"]["reference_assets"]
+        self.assertEqual(["location:station", "style:visual_style"], references)
+
+    def test_asset_job_reads_persisted_state_while_holding_job_lock(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        class ProbeLock:
+            def __init__(self):
+                self.held = False
+
+            def __enter__(self):
+                self.held = True
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                self.held = False
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            jobs_dir = project_dir / "logs" / "interactive_asset_jobs"
+            jobs_dir.mkdir(parents=True)
+            job_path = jobs_dir / "guarded.json"
+            job_path.write_text(json.dumps({
+                "job_id": "guarded",
+                "project_id": "canvas_project",
+                "status": "succeeded",
+            }), encoding="utf-8")
+            probe = ProbeLock()
+            original_read = canvas._read_json
+
+            def guarded_read(path):
+                self.assertTrue(probe.held)
+                return original_read(path)
+
+            with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                canvas,
+                "_JOB_LOCK",
+                probe,
+            ), patch.object(canvas, "_read_json", guarded_read):
+                result = canvas.read_asset_job("canvas_project", "guarded")
+
+        self.assertEqual("succeeded", result["status"])
+
     def test_node_video_requires_a_generated_poster(self):
         from film import interactive_story_canvas as canvas
 
@@ -348,6 +496,8 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertIn('"opening"', html)
         self.assertIn("/api/projects/canvas_project/story-canvas", html)
         self.assertIn("/api/projects/canvas_project/asset-jobs", html)
+        self.assertIn('/?play=1&project=${encodeURIComponent(projectId)}', html)
+        self.assertNotIn('fetch("/api/games/open"', html)
         self.assertIn("job.result?.skipped", html)
         self.assertNotIn("secret-sentinel-must-not-render", html)
 
@@ -374,6 +524,39 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertIn("window.location.replace", html)
         self.assertIn("公共设定", html)
         self.assertIn("剧情节点", html)
+        self.assertIn("networkFailures", html)
+        self.assertIn("window.setTimeout(poll", html)
+
+    def test_canvas_normalizes_untrusted_duration_before_rendering(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        payload = '<img src=x onerror="globalThis.durationXss=true">'
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            story_path = project_dir / "story_graph.json"
+            story = json.loads(story_path.read_text(encoding="utf-8"))
+            story["nodes"]["opening"]["duration"] = payload
+            story_path.write_text(json.dumps(story), encoding="utf-8")
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                html = canvas.render_story_canvas("canvas_project")
+
+        self.assertNotIn(payload, html)
+        self.assertIn('"duration": 8', html)
+
+    def test_story_canvas_ready_rejects_malformed_bible(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            (project_dir / "drama_bible.json").write_text("[]", encoding="utf-8")
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                ready = canvas.story_canvas_ready("canvas_project")
+
+        self.assertFalse(ready)
 
     def test_story_canvas_job_rejects_project_mismatch(self):
         from http.server import ThreadingHTTPServer
@@ -417,6 +600,50 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertEqual(400, response.status)
         self.assertIn("任务与项目不匹配", body)
         self.assertNotIn("another_project", body)
+
+    def test_succeeded_job_with_missing_canvas_is_persisted_as_failed(self):
+        from http.server import ThreadingHTTPServer
+        from film import interactive_runtime
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                interactive_runtime._write_job({
+                    "job_id": "game_missing_canvas",
+                    "project_id": "missing_canvas",
+                    "status": "succeeded",
+                    "stages": {},
+                    "events": [],
+                })
+                server = ThreadingHTTPServer(
+                    ("127.0.0.1", 0),
+                    interactive_runtime.InteractiveRuntimeHandler,
+                )
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1",
+                    server.server_port,
+                    timeout=5,
+                )
+                try:
+                    connection.request(
+                        "GET",
+                        "/project/missing_canvas/story_canvas.html?job=game_missing_canvas",
+                    )
+                    response = connection.getresponse()
+                    response.read()
+                    persisted = interactive_runtime._read_job("game_missing_canvas")
+                finally:
+                    connection.close()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
+
+        self.assertEqual(200, response.status)
+        self.assertEqual("failed", persisted["status"])
+        self.assertIn("画布文件不完整", persisted["error"])
 
     def test_rendered_canvas_keeps_unicode_project_id_for_play_handoff(self):
         from film import interactive_story_canvas as canvas

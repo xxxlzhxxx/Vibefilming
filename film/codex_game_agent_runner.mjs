@@ -40,7 +40,9 @@ INTERACTIVE DRAMA REQUIREMENTS:
   - Each choice effects object may only change the valid state variables. Each condition may only reference those variables and may use only these operators: ${JSON.stringify(dramaContract.condition_ops || [])}.
   - Choices must have text and next; effects and conditions are optional. Do not add more than ${dramaContract.max_choices_per_node} choices to any node.
 - Each node must have title, subtitle, duration, mood, and asset_requirements { scene, continuity_refs }.
-- drama_bible.json must define logline, theme, character bible, location bible, visual_style, narrative variables, and ending intent.
+- drama_bible.json must define logline, theme, visual_style, narrative variables, and ending intent.
+  - Use the exact top-level keys "characters", "locations", and "props" for public visual continuity settings. Each must be an object keyed by a stable short name used in node continuity_refs.
+  - characters must describe role and stable appearance; locations must describe spatial and lighting continuity; props must describe every recurring plot object.
 - game_framework must load story_graph.json at runtime and run the actual generated graph. Do not hardcode an unrelated demo graph.
 - Framework UI must feel like a polished interactive short-drama player: cinematic stage, readable dialogue, choice timing, state feedback and restart.
   - playtest.mjs must validate node links, variable names, condition operators, the two-choice limit, and ensure every ending is reachable from start_node.

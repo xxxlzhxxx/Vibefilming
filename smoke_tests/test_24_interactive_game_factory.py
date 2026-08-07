@@ -12,6 +12,14 @@ from film import workspace as ws
 
 
 class InteractiveGameFactoryTest(unittest.TestCase):
+    def test_codex_drama_contract_uses_canvas_bible_keys(self):
+        runner = (
+            Path(interactive_game_factory.__file__).resolve().parent
+            / "codex_game_agent_runner.mjs"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn('top-level keys "characters", "locations", and "props"', runner)
+
     def test_start_game_job_returns_project_scoped_canvas_url(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -77,6 +85,36 @@ class InteractiveGameFactoryTest(unittest.TestCase):
             for ref in node["asset_requirements"]["continuity_refs"]
         }
         self.assertEqual(set(), required_refs - declared_refs)
+
+    def test_interactive_drama_playtest_rejects_invalid_bible_and_duration(self):
+        with TemporaryDirectory() as tmp:
+            project_dir = Path(tmp)
+            story = interactive_game_factory.build_story_graph_from_brief("雨夜剧院")
+            story["nodes"][story["start_node"]]["duration"] = '<img src=x onerror="alert(1)">'
+            (project_dir / "story_graph.json").write_text(
+                json.dumps(story, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (project_dir / "drama_bible.json").write_text("[]", encoding="utf-8")
+
+            report = interactive_game_factory.test_interactive_drama(
+                project_dir,
+                {
+                    "interactive_drama_contract": {
+                        "min_nodes": 8,
+                        "min_endings": 3,
+                    }
+                },
+            )
+
+        self.assertEqual("failed", report["status"])
+        failed_assertions = {
+            check["assert"]
+            for check in report["checks"]
+            if check["status"] == "fail"
+        }
+        self.assertIn("valid drama_bible.json", failed_assertions)
+        self.assertTrue(any("valid duration" in item for item in failed_assertions))
 
     def test_create_plain_game_project_without_media_assets(self):
         with TemporaryDirectory() as tmp:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import re
 import subprocess
@@ -431,6 +432,7 @@ console.log("mock framework playtest passed");
             "theme": "选择与代价",
             "characters": {"protagonist": "待素材阶段锁定角色视觉设定"},
             "locations": {"main_location": "待素材阶段锁定场景视觉设定"},
+            "props": {"core_clue": "待素材阶段锁定关键道具视觉设定"},
             "visual_style": "待素材阶段锁定统一镜头与色彩风格",
             "ending_intent": ["真相", "代价", "余韵"],
             "generated_by": "mock_runner",
@@ -536,15 +538,33 @@ def test_interactive_drama(project_dir: Path, spec: dict[str, Any]) -> dict[str,
     story_path = project_dir / "story_graph.json"
     bible_path = project_dir / "drama_bible.json"
     story: dict[str, Any] = {}
+    bible: dict[str, Any] = {}
     try:
         story = json.loads(story_path.read_text(encoding="utf-8"))
     except Exception as exc:
         checks.append({"assert": "valid story_graph.json", "status": "fail", "error": str(exc)})
+    try:
+        loaded_bible = json.loads(bible_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded_bible, dict):
+            raise ValueError("drama bible root must be an object")
+        bible = loaded_bible
+        checks.append({"assert": "valid drama_bible.json", "status": "pass"})
+    except Exception as exc:
+        checks.append({"assert": "valid drama_bible.json", "status": "fail", "error": str(exc)})
+    if bible:
+        characters = bible.get("characters") or bible.get("character_bible")
+        locations = bible.get("locations") or bible.get("location_bible")
+        props = bible.get("props") or bible.get("prop_bible")
+        checks.extend([
+            {"assert": "drama bible has characters", "status": "pass" if isinstance(characters, (dict, list)) and bool(characters) else "fail"},
+            {"assert": "drama bible has locations", "status": "pass" if isinstance(locations, (dict, list)) and bool(locations) else "fail"},
+            {"assert": "drama bible has props", "status": "pass" if isinstance(props, (dict, list)) and bool(props) else "fail"},
+            {"assert": "drama bible has visual_style", "status": "pass" if isinstance(bible.get("visual_style"), str) and bool(bible["visual_style"].strip()) else "fail"},
+        ])
     nodes = story.get("nodes") if isinstance(story.get("nodes"), dict) else {}
     start = story.get("start_node")
     endings = [node_id for node_id, node in nodes.items() if isinstance(node, dict) and node.get("ending")]
     checks.extend([
-        {"assert": "drama_bible.json exists", "status": "pass" if bible_path.is_file() else "fail"},
         {"assert": f"at least {contract.get('min_nodes', 8)} story nodes", "status": "pass" if len(nodes) >= contract.get("min_nodes", 8) else "fail"},
         {"assert": "start node exists", "status": "pass" if start in nodes else "fail"},
         {"assert": f"at least {contract.get('min_endings', 3)} endings", "status": "pass" if len(endings) >= contract.get("min_endings", 3) else "fail"},
@@ -556,6 +576,14 @@ def test_interactive_drama(project_dir: Path, spec: dict[str, Any]) -> dict[str,
         required = ("title", "subtitle", "duration", "mood", "asset_requirements")
         missing = [key for key in required if key not in node]
         checks.append({"assert": f"{node_id} has drama fields", "status": "pass" if not missing else "fail", "missing": missing})
+        duration = node.get("duration")
+        duration_valid = (
+            isinstance(duration, (int, float))
+            and not isinstance(duration, bool)
+            and math.isfinite(float(duration))
+            and float(duration) > 0
+        )
+        checks.append({"assert": f"{node_id} has valid duration", "status": "pass" if duration_valid else "fail"})
         if not node.get("ending"):
             choices = node.get("choices", [])
             valid = isinstance(choices, list) and len(choices) >= 2 and all(choice.get("next") in nodes for choice in choices if isinstance(choice, dict))

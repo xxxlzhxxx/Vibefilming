@@ -43,9 +43,54 @@ class InteractiveRuntimeTest(unittest.TestCase):
         self.assertIn("/api/games", html)
         self.assertIn("/api/jobs/", html)
         self.assertIn("/api/library", html)
-        self.assertIn("window.location.assign(data.job_url)", html)
+        self.assertIn("window.location.assign(data.canvas_url || data.job_url)", html)
+        self.assertIn('<option value="branching_cinema" selected>', html)
+        self.assertNotIn("window.location.assign(data.job_url)", html)
         self.assertIn('params.get("play") === "1"', html)
+        self.assertIn('params.get("project")', html)
+        self.assertIn('/api/projects/${encodeURIComponent(projectId)}/runtime', html)
         self.assertIn("localStorage", html)
+
+    def test_project_runtime_package_does_not_mutate_global_runtime_state(self):
+        from film import interactive_game_factory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                interactive_game_factory.create_plain_game_project(
+                    "雨夜车站的两难选择",
+                    project_id="isolated_runtime",
+                )
+                before = dict(interactive_runtime._STATE)
+                package = interactive_runtime._build_project_runtime_package(
+                    "isolated_runtime"
+                )
+
+        self.assertEqual(before, interactive_runtime._STATE)
+        self.assertEqual("vibefilming.interactive_runtime_package.v1", package["schema"])
+        self.assertEqual("/project/isolated_runtime/", package["media_base_url"])
+
+    def test_agent_drama_project_uses_runtime_template_for_playback(self):
+        import os
+        from film import interactive_game_factory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(ws, "PROJECTS_ROOT", root), patch.dict(
+                os.environ,
+                {"VIBEFILMING_CODEX_MODE": "mock"},
+            ):
+                interactive_game_factory.create_agent_game_project(
+                    "互动短剧：深夜站台",
+                    project_id="agent_runtime",
+                    template_id="branching_cinema",
+                )
+                package = interactive_runtime._build_project_runtime_package(
+                    "agent_runtime"
+                )
+
+        self.assertEqual("branching_cinema_v1", package["template"]["template_id"])
+        self.assertEqual("vibefilming.game_template.v1", package["template"]["schema"])
 
     def test_builtin_game_template_defines_runtime_contract(self):
         template = interactive_runtime.BRANCHING_CINEMA_TEMPLATE

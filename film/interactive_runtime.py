@@ -68,6 +68,22 @@ def _write_job(job: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _fail_game_job(job_id: str, message: str) -> dict[str, Any]:
+    with _JOB_LOCK:
+        job = _read_job(job_id)
+        if job.get("status") == "succeeded":
+            job["status"] = "failed"
+            job["error"] = message
+            job.setdefault("events", []).append({
+                "at": time.strftime("%H:%M:%S"),
+                "stage": "canvas",
+                "status": "failed",
+                "message": message,
+            })
+            _write_job(job)
+        return job
+
+
 def _job_progress(job: dict[str, Any]) -> int:
     states = job.get("stages") or {}
     complete = sum(
@@ -596,6 +612,14 @@ def _build_runtime_package() -> dict[str, Any]:
     story = _load_story_graph()
     template = _load_game_template(story)
     assets = _load_asset_manifest()
+    return _build_runtime_package_values(story, assets, template)
+
+
+def _build_runtime_package_values(
+    story: dict[str, Any],
+    assets: dict[str, Any],
+    template: dict[str, Any],
+) -> dict[str, Any]:
     issues = [
         *_validate_story_graph(story, template),
         *_validate_asset_manifest(assets, story, template),
@@ -609,6 +633,48 @@ def _build_runtime_package() -> dict[str, Any]:
         "assets": assets,
         "playable_story": _build_playable_story(story, assets, template),
     }
+
+
+def _project_runtime_file(project_dir: Path, value: Any, fallback: str) -> Path:
+    candidate = Path(str(value or fallback))
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    resolved = candidate.resolve()
+    root = project_dir.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError(f"project runtime file is outside project: {fallback}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"project runtime file not found: {resolved}")
+    return resolved
+
+
+def _build_project_runtime_package(project_id: str) -> dict[str, Any]:
+    from . import workspace as ws
+
+    project_dir = ws.project_dir(project_id).resolve()
+    manifest = ws.read_manifest(project_id)
+    game = manifest.get("interactive_game")
+    if not isinstance(game, dict):
+        raise ValueError("项目不是互动游戏项目")
+    story = _load_json_file(
+        _project_runtime_file(project_dir, game.get("story_graph_path"), "story_graph.json")
+    )
+    assets = _load_json_file(
+        _project_runtime_file(project_dir, game.get("asset_manifest_path"), "asset_manifest.json")
+    )
+    runtime_template = GAME_TEMPLATES.get(str(story.get("template_id") or ""))
+    template = runtime_template or _load_json_file(
+        _project_runtime_file(
+            project_dir,
+            game.get("template_path"),
+            "game_template.json",
+        )
+    )
+    _validate_game_template(template)
+    package = _build_runtime_package_values(story, assets, template)
+    package["project_id"] = project_id
+    package["media_base_url"] = f"/project/{quote(project_id, safe='')}/"
+    return package
 
 
 def _guess_media_type(path: Path) -> str:
@@ -816,6 +882,9 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
                         )
                     )
                     return
+                if len(parts) == 2 and parts[1] == "runtime":
+                    self._send_json(_build_project_runtime_package(project_id))
+                    return
                 if len(parts) == 3 and parts[1] == "asset-jobs":
                     from . import interactive_story_canvas
 
@@ -847,11 +916,10 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
                             self._send_json({"error": "任务与项目不匹配"}, 400)
                             return
                         if job.get("status") == "succeeded" and not interactive_story_canvas.story_canvas_ready(project_id):
-                            job = {
-                                **job,
-                                "status": "failed",
-                                "error": "任务已结束，但剧情画布文件不完整。请返回首页重新生成。",
-                            }
+                            job = _fail_game_job(
+                                job_id,
+                                "任务已结束，但剧情画布文件不完整。请返回首页重新生成。",
+                            )
                         self._send_html(
                             interactive_story_canvas.render_story_canvas_loading(
                                 project_id,
@@ -930,17 +998,14 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
                 if not isinstance(game, dict):
                     self._send_json({"error": "项目不是互动游戏项目"}, 400)
                     return
-                _STATE["template_path"] = None
-                _STATE["graph_path"] = Path(game["story_graph_path"]).resolve()
-                _STATE["assets_path"] = Path(game["asset_manifest_path"]).resolve()
-                _STATE["media_root"] = Path(game["asset_manifest_path"]).resolve().parent
+                runtime = _build_project_runtime_package(project_id)
                 self._send_json({
                     "project_id": project_id,
                     "game": {
                         **game,
                         **self._game_urls(project_id, str(game.get("template_id") or "")),
                     },
-                    "runtime": _build_runtime_package(),
+                    "runtime": runtime,
                 })
             except FileNotFoundError as exc:
                 self._send_json({"error": str(exc)}, 404)
@@ -1795,7 +1860,7 @@ RUNTIME_HTML = r"""<!doctype html>
   <section id="launcher" class="launcher">
     <div class="launcher-shell">
       <aside class="launcher-sidebar">
-        <div class="launcher-logo"><span>VF</span> Game Lab</div>
+        <div class="launcher-logo"><span>VF</span> Story Lab</div>
         <div class="launcher-nav">
           <button id="new-game">New Game</button>
         </div>
@@ -1805,11 +1870,11 @@ RUNTIME_HTML = r"""<!doctype html>
 
       <main class="launcher-main">
         <section class="hero">
-          <h1>Hi, I'm <span class="warm">Vibe Game</span></h1>
-          <p class="hero-subtitle">输入一个想法，我会先生成无素材互动游戏：模板、剧情图谱、分支和可玩框架都会自动连起来。</p>
+          <h1>Hi, I'm <span class="warm">Vibe Story</span></h1>
+          <p class="hero-subtitle">输入一个故事想法，我会生成树状分支剧本并直接带你进入制作画布，再从公共设定开始逐段生成图片和视频。</p>
 
           <div class="prompt-card">
-            <textarea id="game-brief" class="prompt-input" placeholder="输入你的游戏想法，比如：赛博茶馆里调查一封会自己改写的信..."></textarea>
+            <textarea id="game-brief" class="prompt-input" placeholder="输入你的互动剧想法，比如：赛博茶馆里调查一封会自己改写的信..."></textarea>
             <div class="prompt-toolbar">
               <div class="tool-pills">
                 <span>Auto</span>
@@ -1819,7 +1884,7 @@ RUNTIME_HTML = r"""<!doctype html>
                   <option value="">Auto Template</option>
                   <option value="tower_defense">塔防</option>
                   <option value="card_battle">卡牌</option>
-                  <option value="branching_cinema">互动影游</option>
+                  <option value="branching_cinema" selected>互动影游</option>
                 </select>
               </div>
               <button id="generate-game" class="generate-btn" title="生成游戏">✦</button>
@@ -1969,7 +2034,8 @@ RUNTIME_HTML = r"""<!doctype html>
     function mediaUrl(src) {
       if (!src) return "";
       if (/^(https?:)?\/\//.test(src) || src.startsWith("data:")) return src;
-      return "/media/" + src.split("/").map(encodeURIComponent).join("/");
+      const mediaBase = runtime?.media_base_url || "/media/";
+      return mediaBase + src.split("/").map(encodeURIComponent).join("/");
     }
 
     function conditionText(condition) {
@@ -2276,7 +2342,7 @@ RUNTIME_HTML = r"""<!doctype html>
         });
         const data = await res.json();
         if (data.error) throw new Error(data.error);
-          window.location.assign(data.job_url);
+        window.location.assign(data.canvas_url || data.job_url);
       } catch (err) {
         $("generation-status").textContent = err.message || String(err);
       } finally {
@@ -2303,7 +2369,11 @@ RUNTIME_HTML = r"""<!doctype html>
     async function init() {
       const params = new URLSearchParams(window.location.search);
       if (params.get("play") === "1") {
-        const response = await fetch("/api/runtime", {cache: "no-store"});
+        const projectId = params.get("project");
+        const runtimeUrl = projectId
+          ? `/api/projects/${encodeURIComponent(projectId)}/runtime`
+          : "/api/runtime";
+        const response = await fetch(runtimeUrl, {cache: "no-store"});
         const packageData = await response.json();
         if (!response.ok || packageData.error) throw new Error(packageData.error || "无法加载试玩数据");
         enterPlayer(packageData);

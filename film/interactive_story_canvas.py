@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import re
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -82,8 +83,65 @@ def _named_entries(value: Any) -> list[tuple[str, str]]:
     return []
 
 
-def _common_asset_specs(bible: dict[str, Any]) -> list[dict[str, str]]:
+def _reference_matches(reference: Any, asset_key: Any) -> bool:
+    return _reference_match_score(reference, asset_key) > 0
+
+
+def _reference_match_score(reference: Any, asset_key: Any) -> int:
+    reference_text = str(reference or "").strip().lower()
+    asset_text = str(asset_key or "").strip().lower()
+    if not reference_text or not asset_text:
+        return 0
+    if reference_text == asset_text:
+        return 3
+    if len(asset_text) >= 2 and asset_text in reference_text:
+        return 2
+    if len(reference_text) >= 2 and reference_text in asset_text:
+        return 1
+    return 0
+
+
+def _public_bible_sections(
+    bible: dict[str, Any],
+    story: dict[str, Any] | None = None,
+) -> dict[str, dict[str, str]]:
+    aliases = {
+        "characters": ("characters", "character_bible"),
+        "locations": ("locations", "location_bible"),
+        "props": ("props", "prop_bible"),
+    }
+    sections: dict[str, dict[str, str]] = {}
+    for section, keys in aliases.items():
+        value = next((bible.get(key) for key in keys if bible.get(key)), {})
+        sections[section] = dict(_named_entries(value))
+
+    if story:
+        known_keys = [
+            *sections["characters"],
+            *sections["locations"],
+            *sections["props"],
+        ]
+        reference_counts = Counter(
+            str(reference).strip()
+            for node in (story.get("nodes") or {}).values()
+            if isinstance(node, dict)
+            for reference in ((node.get("asset_requirements") or {}).get("continuity_refs") or [])
+            if str(reference).strip()
+        )
+        for reference, count in reference_counts.items():
+            if count < 2 or any(_reference_matches(reference, key) for key in known_keys):
+                continue
+            sections["props"].setdefault(reference, f"剧情中重复出现的连续性道具：{reference}")
+            known_keys.append(reference)
+    return sections
+
+
+def _common_asset_specs(
+    bible: dict[str, Any],
+    story: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
     style = _description(bible.get("visual_style")) or "写实电影感，统一角色造型、空间方向和色彩。"
+    sections = _public_bible_sections(bible, story)
     specs: list[dict[str, str]] = []
     labels = {
         "characters": ("character", "角色"),
@@ -91,7 +149,7 @@ def _common_asset_specs(bible: dict[str, Any]) -> list[dict[str, str]]:
         "props": ("prop", "道具"),
     }
     for section, (kind, label) in labels.items():
-        for key, description in _named_entries(bible.get(section)):
+        for key, description in sections[section].items():
             prompt_prefix = {
                 "character": "角色设定参考图，完整展示稳定的身份、脸、体型、服装和配饰",
                 "location": "场景设定参考图，清楚展示空间结构、入口、光源和关键陈设",
@@ -133,6 +191,18 @@ def _node_prompts(node_id: str, node: dict[str, Any], bible: dict[str, Any]) -> 
     return image_prompt, video_prompt
 
 
+def _safe_duration(value: Any, default: int = 8) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        duration = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(duration) or duration <= 0:
+        return default
+    return max(1, min(3600, int(round(duration))))
+
+
 def ensure_asset_manifest(project_dir: Path) -> dict[str, Any]:
     with _MANIFEST_LOCK:
         return _ensure_asset_manifest_unlocked(project_dir)
@@ -154,7 +224,7 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
 
     existing_common = manifest.get("common_assets") if isinstance(manifest.get("common_assets"), dict) else {}
     normalized_common: dict[str, dict[str, Any]] = {}
-    for spec in _common_asset_specs(bible):
+    for spec in _common_asset_specs(bible, story):
         previous = existing_common.get(spec["id"]) if isinstance(existing_common.get(spec["id"]), dict) else {}
         image = str(previous.get("image") or "")
         if image and _asset_file(project_dir, image) is None:
@@ -171,7 +241,7 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
         }
     manifest["common_assets"] = normalized_common
 
-    common_ids = set(normalized_common)
+    common_ids = list(normalized_common)
     existing_nodes = manifest.get("nodes") if isinstance(manifest.get("nodes"), dict) else {}
     normalized_nodes: dict[str, dict[str, Any]] = {}
     for node_id, raw_node in (story.get("nodes") or {}).items():
@@ -204,19 +274,20 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
         selected = []
         unresolved = []
         for ref in refs:
-            suffix = str(ref).lower()
-            matched = False
-            for common_id in common_ids:
-                if common_id.split(":", 1)[-1].lower() == suffix and common_id not in selected:
-                    selected.append(common_id)
-                    matched = True
-            if not matched:
+            candidates = []
+            for index, common_id in enumerate(common_ids):
+                asset_key = common_id.split(":", 1)[-1]
+                score = _reference_match_score(ref, asset_key)
+                if score:
+                    candidates.append((score, len(asset_key), -index, common_id))
+            if candidates:
+                best_id = max(candidates)[-1]
+                if best_id not in selected:
+                    selected.append(best_id)
+            else:
                 unresolved.append(str(ref))
         if "style:visual_style" in common_ids and "style:visual_style" not in selected:
             selected.append("style:visual_style")
-        previous_refs = previous.get("reference_assets") if isinstance(previous.get("reference_assets"), list) else []
-        reference_assets = [*previous_refs]
-        reference_assets.extend(asset_id for asset_id in selected if asset_id not in reference_assets)
         image_prompt, video_prompt = _node_prompts(node_id, node, bible)
         normalized_nodes[node_id] = {
             **previous,
@@ -225,7 +296,7 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
             "video": video,
             "image_prompt": str(previous.get("image_prompt") or image_prompt),
             "video_prompt": str(previous.get("video_prompt") or video_prompt),
-            "reference_assets": reference_assets,
+            "reference_assets": selected,
             "unresolved_references": unresolved,
             "image_job": image_job,
             "video_job": video_job,
@@ -278,6 +349,7 @@ def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> di
     assets = ensure_asset_manifest(project_dir)
     project_id = project_id or str(manifest.get("project_id") or project_dir.name)
     depths = _story_depths(story)
+    public_sections = _public_bible_sections(bible, story)
 
     projected_nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
@@ -294,7 +366,7 @@ def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> di
             "title": node.get("title") or node_id,
             "subtitle": node.get("subtitle") or "",
             "dialogue": node.get("dialogue") or "",
-            "duration": node.get("duration") or 8,
+            "duration": _safe_duration(node.get("duration")),
             "mood": node.get("mood") or "",
             "ending": node.get("ending"),
             "choices": node.get("choices") or [],
@@ -333,10 +405,10 @@ def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> di
             "logline": bible.get("logline") or story.get("logline") or "",
             "theme": bible.get("theme") or "",
             "visual_style": bible.get("visual_style") or "",
-            "characters": bible.get("characters") or {},
-            "locations": bible.get("locations") or {},
-            "props": bible.get("props") or {},
-            "variables": bible.get("variables") or {},
+            "characters": public_sections["characters"],
+            "locations": public_sections["locations"],
+            "props": public_sections["props"],
+            "variables": bible.get("variables") or bible.get("narrative_variables") or {},
             "ending_intent": bible.get("ending_intent") or {},
         },
         "common_assets": common_assets,
@@ -415,6 +487,7 @@ def _selected_common_paths(
 def _set_common_state(
     project_dir: Path,
     asset_id: str,
+    invalidate_dependents: bool = False,
     **changes: Any,
 ) -> dict[str, Any]:
     with _MANIFEST_LOCK:
@@ -423,6 +496,19 @@ def _set_common_state(
         if not isinstance(item, dict):
             raise ValueError(f"unknown common asset: {asset_id}")
         item.update(changes)
+        if invalidate_dependents:
+            for node in (assets.get("nodes") or {}).values():
+                if not isinstance(node, dict) or asset_id not in (node.get("reference_assets") or []):
+                    continue
+                node.update({
+                    "status": "pending",
+                    "poster": "",
+                    "video": "",
+                    "image_job": {},
+                    "video_job": {},
+                    "error": "",
+                })
+            assets["status"] = "pending"
         _write_json_atomic(project_dir / "asset_manifest.json", assets)
         return assets
 
@@ -466,7 +552,14 @@ def _generate_common_asset(
         if not generated.is_file():
             raise RuntimeError(f"image generator did not write output: {generated}")
         rel = _relative_path(project_dir, generated)
-        _set_common_state(project_dir, asset_id, status="done", image=rel, error="")
+        _set_common_state(
+            project_dir,
+            asset_id,
+            invalidate_dependents=True,
+            status="done",
+            image=rel,
+            error="",
+        )
         return rel
     except Exception as exc:
         _set_common_state(project_dir, asset_id, status="failed", error=str(exc))
@@ -547,7 +640,7 @@ def _generate_node_video(
         raise ValueError(f"节点 {node_id} 的场景图文件不存在，请重新生成场景图")
     public_refs = _selected_common_paths(project_dir, assets, node_asset)
     references = [str(poster_path.resolve()), *public_refs][:9]
-    duration = max(4, min(15, int(node.get("duration") or 8)))
+    duration = max(4, min(15, _safe_duration(node.get("duration"))))
     output = project_dir / "shots" / "interactive" / f"{_safe_name(node_id)}.mp4"
     _set_node_state(
         project_dir,
@@ -692,8 +785,8 @@ def read_asset_job(project_id: str, job_id: str) -> dict[str, Any]:
     path = _job_path(project_id, job_id)
     if not path.is_file():
         raise FileNotFoundError(f"asset job not found: {job_id}")
-    job = _read_json(path)
     with _JOB_LOCK:
+        job = _read_json(path)
         if job.get("status") in {"queued", "running"} and job_id not in _RUNNING_JOBS.values():
             message = "服务重启后无法恢复该素材任务，请重新提交。"
             job.update({
@@ -855,8 +948,8 @@ def start_asset_job(
         except Exception as exc:
             job.update({"status": "failed", "progress": 100, "error": str(exc), "finished_at": time.time()})
         finally:
-            _write_job(job)
             with _JOB_LOCK:
+                _write_job(job)
                 _RUNNING_JOBS.pop(key, None)
 
     threading.Thread(target=worker, daemon=True, name=f"asset-{job['job_id'][:8]}").start()
@@ -871,10 +964,27 @@ def story_canvas_ready(project_id: str) -> bool:
         "story_graph.json",
         "asset_manifest.json",
     )
-    return project_dir.is_dir() and all(
-        (project_dir / filename).is_file()
-        for filename in required_files
-    )
+    if not project_dir.is_dir() or not all(
+        (project_dir / filename).is_file() for filename in required_files
+    ):
+        return False
+    try:
+        _read_json(project_dir / "manifest.json")
+        bible = _read_json(project_dir / "drama_bible.json")
+        story = _read_json(project_dir / "story_graph.json")
+        _read_json(project_dir / "asset_manifest.json")
+        sections = _public_bible_sections(bible, story)
+        nodes = story.get("nodes")
+        if not isinstance(nodes, dict) or not nodes or story.get("start_node") not in nodes:
+            return False
+        if not sections["characters"] or not sections["locations"] or not _description(bible.get("visual_style")):
+            return False
+        return all(
+            isinstance(node, dict) and _safe_duration(node.get("duration"), 0) > 0
+            for node in nodes.values()
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
 
 
 def render_story_canvas_loading(
@@ -1041,6 +1151,7 @@ def render_story_canvas_loading(
       playtest: "检查分支与结局", canvas: "组装剧情画布", assets: "准备素材工作流"
     };
     let pollTimer = 0;
+    let networkFailures = 0;
 
     function stageProgress(job) {
       if (Number.isFinite(Number(job.progress))) return Math.max(0, Math.min(100, Number(job.progress)));
@@ -1103,8 +1214,16 @@ def render_story_canvas_loading(
         const response = await fetch(`${jobUrl}?ts=${Date.now()}`, {cache: "no-store"});
         const job = await response.json();
         if (!response.ok) throw new Error(job.error || "无法读取生成任务");
+        networkFailures = 0;
         if (renderJob(job)) pollTimer = window.setTimeout(poll, 1200);
       } catch (error) {
+        networkFailures += 1;
+        if (networkFailures <= 3) {
+          document.getElementById("status").textContent = "重试中";
+          document.getElementById("message").textContent = `连接暂时中断，正在第 ${networkFailures} 次重试`;
+          pollTimer = window.setTimeout(poll, networkFailures * 1200);
+          return;
+        }
         setFailure(error.message || String(error));
       }
     }
@@ -1375,7 +1494,7 @@ def render_story_canvas(project_id: str) -> str:
         return `<article class="story-node ${node.id === selectedId ? "active" : ""}" data-node="${esc(node.id)}" style="left:${p.x}px;top:${p.y}px">
           <div class="node-head"><span class="node-index">${index + 1}</span><strong>${esc(node.title)}</strong><span class="status ${status(node.asset.status)}">${esc(node.asset.status)}</span></div>
           <div class="node-media">${media(node.asset, "")}</div>
-          <div class="node-body"><p>${esc(node.subtitle)}</p><div class="node-foot"><span>${node.duration}s · ${esc(node.mood)}</span><span>${node.ending ? "结局" : `${node.choices.length} 选择`}</span></div></div>
+          <div class="node-body"><p>${esc(node.subtitle)}</p><div class="node-foot"><span>${esc(node.duration)}s · ${esc(node.mood)}</span><span>${node.ending ? "结局" : `${node.choices.length} 选择`}</span></div></div>
         </article>`;
       }).join("");
       document.querySelectorAll("[data-node]").forEach(card => card.onclick = event => { event.stopPropagation(); openDrawer(card.dataset.node); });
@@ -1459,10 +1578,8 @@ def render_story_canvas(project_id: str) -> str:
       }
       setTimeout(() => $("job-banner").classList.remove("visible"), 5000);
     }
-    async function openPlayer() {
-      const response = await fetch("/api/games/open", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({project_id:projectId})});
-      if (!response.ok) { const result = await response.json(); showJob(result.error || "无法打开试玩"); return; }
-      window.location.href = "/?play=1";
+    function openPlayer() {
+      window.location.href = `/?play=1&project=${encodeURIComponent(projectId)}`;
     }
     document.querySelectorAll("[data-action]").forEach(btn => btn.onclick = () => runAction(btn.dataset.action));
     $("refresh").onclick = () => refreshData().catch(error => showJob(error.message));
