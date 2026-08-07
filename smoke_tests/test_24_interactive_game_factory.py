@@ -12,6 +12,28 @@ from film import workspace as ws
 
 
 class InteractiveGameFactoryTest(unittest.TestCase):
+    def test_start_game_job_returns_project_scoped_canvas_url(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                interactive_runtime.threading.Thread,
+                "start",
+            ):
+                result = interactive_runtime._start_game_job(
+                    "一座会改变记忆的剧院",
+                    "branching_cinema",
+                    "中文 项目",
+                )
+
+        self.assertEqual(
+            result["canvas_url"],
+            (
+                "/project/%E4%B8%AD%E6%96%87%20%E9%A1%B9%E7%9B%AE/"
+                f"story_canvas.html?job={result['job_id']}"
+            ),
+        )
+        self.assertEqual(f"/?job={result['job_id']}", result["job_url"])
+
     def test_game_job_state_is_written_through_an_atomic_temporary_file(self):
         observed_paths = []
         original_write_text = Path.write_text

@@ -140,11 +140,16 @@ def _start_game_job(brief: str, template_id: str | None, project_id: str | None)
                 _write_job(current)
 
     threading.Thread(target=run, name=f"interactive-game-{job_id}", daemon=True).start()
+    encoded_job_id = quote(job_id, safe="")
+    encoded_project_id = quote(project_id, safe="")
     return {
         "job_id": job_id,
         "project_id": project_id,
         "status": "queued",
-        "job_url": f"/?job={quote(job_id, safe='')}",
+        "job_url": f"/?job={encoded_job_id}",
+        "canvas_url": (
+            f"/project/{encoded_project_id}/story_canvas.html?job={encoded_job_id}"
+        ),
     }
 
 
