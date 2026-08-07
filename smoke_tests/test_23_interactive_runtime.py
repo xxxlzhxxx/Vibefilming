@@ -1,9 +1,38 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from film import interactive_runtime
+from film import workspace as ws
 
 
 class InteractiveRuntimeTest(unittest.TestCase):
+    def test_project_dir_rejects_paths_outside_projects_root(self):
+        with TemporaryDirectory() as tmp:
+            temp_root = Path(tmp)
+            projects_root = temp_root / "projects"
+            projects_root.mkdir()
+            (temp_root / "outside").mkdir()
+
+            with patch.object(ws, "PROJECTS_ROOT", projects_root):
+                with self.assertRaisesRegex(ValueError, "project_id"):
+                    ws.project_dir("../outside")
+
+    def test_branching_projects_open_production_canvas(self):
+        branching = interactive_runtime.InteractiveRuntimeHandler._game_urls(
+            "drama_demo",
+            "branching_cinema",
+        )
+        card = interactive_runtime.InteractiveRuntimeHandler._game_urls(
+            "card_demo",
+            "card_battle",
+        )
+
+        self.assertEqual("/project/drama_demo/story_canvas.html", branching["canvas_url"])
+        self.assertEqual("/project/drama_demo/game_canvas.html", branching["workflow_canvas_url"])
+        self.assertEqual("/project/card_demo/game_canvas.html", card["canvas_url"])
+
     def test_runtime_html_contains_shell_mount_points(self):
         html = interactive_runtime.render_runtime_html()
         self.assertIn('id="story-title"', html)
@@ -15,6 +44,7 @@ class InteractiveRuntimeTest(unittest.TestCase):
         self.assertIn("/api/jobs/", html)
         self.assertIn("/api/library", html)
         self.assertIn("window.location.assign(data.job_url)", html)
+        self.assertIn('params.get("play") === "1"', html)
         self.assertIn("localStorage", html)
 
     def test_builtin_game_template_defines_runtime_contract(self):

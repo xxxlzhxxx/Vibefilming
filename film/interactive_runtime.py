@@ -50,10 +50,16 @@ def _read_job(job_id: str) -> dict[str, Any]:
 
 def _write_job(job: dict[str, Any]) -> None:
     job["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    _job_path(job["job_id"]).write_text(
-        json.dumps(job, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    path = _job_path(job["job_id"])
+    temporary = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex}")
+    try:
+        temporary.write_text(
+            json.dumps(job, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _job_progress(job: dict[str, Any]) -> int:
@@ -651,7 +657,14 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
     def _send_project_file(self, project_id: str, rel_path: str):
         from . import workspace as ws
 
-        project_root = ws.project_dir(project_id).resolve()
+        try:
+            project_root = ws.project_dir(project_id).resolve()
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, 400)
+            return
+        except FileNotFoundError as exc:
+            self._send_json({"error": str(exc)}, 404)
+            return
         target = (project_root / rel_path).resolve()
         if project_root != target and project_root not in target.parents:
             self._send_json({"error": "project path is outside project root"}, 403)
@@ -668,10 +681,13 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     @staticmethod
-    def _game_urls(project_id: str) -> dict[str, str]:
+    def _game_urls(project_id: str, template_id: str = "") -> dict[str, str]:
         encoded = quote(project_id, safe="")
+        is_drama = template_id in {"branching_cinema", "branching_cinema_v1"}
+        workflow_canvas_url = f"/project/{encoded}/game_canvas.html"
         return {
-            "canvas_url": f"/project/{encoded}/game_canvas.html",
+            "canvas_url": f"/project/{encoded}/story_canvas.html" if is_drama else workflow_canvas_url,
+            "workflow_canvas_url": workflow_canvas_url,
             "framework_url": f"/project/{encoded}/game_framework/index.html",
         }
 
@@ -742,7 +758,7 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
                             "framework_entry": game.get("framework_entry", ""),
                             "canvas_path": game.get("canvas_path", ""),
                             "asset_generation": game.get("asset_generation", ""),
-                            **self._game_urls(item["project_id"]),
+                            **self._game_urls(item["project_id"], str(game.get("template_id") or "")),
                         })
                 self._send_json({"games": games})
             except Exception as exc:
@@ -757,9 +773,14 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
                 job = _read_job(job_id)
                 job["progress"] = job.get("progress", _job_progress(job))
                 if job.get("result"):
+                    result_template = str(
+                        job["result"].get("template_id")
+                        or job.get("template_id")
+                        or ""
+                    )
                     job["result"] = {
                         **job["result"],
-                        **self._game_urls(job["project_id"]),
+                        **self._game_urls(job["project_id"], result_template),
                     }
                 self._send_json(job)
             except FileNotFoundError as exc:
@@ -767,10 +788,51 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 500)
             return
+        if route.startswith("/api/projects/"):
+            parts = route[len("/api/projects/"):].split("/")
+            try:
+                project_id = unquote(parts[0]) if parts else ""
+                if len(parts) == 2 and parts[1] == "story-canvas":
+                    from . import interactive_story_canvas
+                    from . import workspace as ws
+
+                    self._send_json(
+                        interactive_story_canvas.build_canvas_payload(
+                            ws.project_dir(project_id),
+                            project_id=project_id,
+                        )
+                    )
+                    return
+                if len(parts) == 3 and parts[1] == "asset-jobs":
+                    from . import interactive_story_canvas
+
+                    self._send_json(interactive_story_canvas.read_asset_job(project_id, unquote(parts[2])))
+                    return
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, 404)
+                return
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+                return
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+                return
         if route.startswith("/project/"):
             parts = route[len("/project/"):].split("/", 1)
             if len(parts) != 2:
                 self._send_json({"error": "project file route must include project id and path"}, 404)
+                return
+            if unquote(parts[1]) == "story_canvas.html":
+                try:
+                    from . import interactive_story_canvas
+
+                    self._send_html(interactive_story_canvas.render_story_canvas(unquote(parts[0])))
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, 404)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
                 return
             self._send_project_file(unquote(parts[0]), unquote(parts[1]))
             return
@@ -781,6 +843,29 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = urlsplit(self.path).path
+        if route.startswith("/api/projects/"):
+            parts = route[len("/api/projects/"):].split("/")
+            if len(parts) == 2 and parts[1] == "asset-jobs":
+                try:
+                    from . import interactive_story_canvas
+
+                    payload = self._read_json()
+                    job = interactive_story_canvas.start_asset_job(
+                        unquote(parts[0]),
+                        action=str(payload.get("action") or ""),
+                        node_id=str(payload.get("node_id") or "").strip() or None,
+                        common_asset_id=str(payload.get("common_asset_id") or "").strip() or None,
+                    )
+                    self._send_json(job, 202)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, 404)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                except RuntimeError as exc:
+                    self._send_json({"error": str(exc)}, 409)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
         if route == "/api/games":
             try:
                 payload = self._read_json()
@@ -817,11 +902,16 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
                 _STATE["media_root"] = Path(game["asset_manifest_path"]).resolve().parent
                 self._send_json({
                     "project_id": project_id,
-                    "game": {**game, **self._game_urls(project_id)},
+                    "game": {
+                        **game,
+                        **self._game_urls(project_id, str(game.get("template_id") or "")),
+                    },
                     "runtime": _build_runtime_package(),
                 })
             except FileNotFoundError as exc:
                 self._send_json({"error": str(exc)}, 404)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 500)
             return
@@ -2177,10 +2267,18 @@ RUNTIME_HTML = r"""<!doctype html>
     }
 
     async function init() {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("play") === "1") {
+        const response = await fetch("/api/runtime", {cache: "no-store"});
+        const packageData = await response.json();
+        if (!response.ok || packageData.error) throw new Error(packageData.error || "无法加载试玩数据");
+        enterPlayer(packageData);
+        return;
+      }
       document.body.className = "launch-mode";
       await loadLibrary();
-        const jobId = new URLSearchParams(window.location.search).get("job");
-        if (jobId) await trackJob(jobId);
+      const jobId = params.get("job");
+      if (jobId) await trackJob(jobId);
     }
 
     $("restart").addEventListener("click", () => {

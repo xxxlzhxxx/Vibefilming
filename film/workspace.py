@@ -73,8 +73,20 @@ def project_create(brief: str, max_seedance_calls: int = 0) -> dict:
     return manifest
 
 
-def project_dir(project_id: str) -> Path:
+def project_path(project_id: str) -> Path:
+    project_id = str(project_id or "")
+    if not project_id or project_id in {".", ".."} or "/" in project_id or "\\" in project_id:
+        raise ValueError("project_id must be a single directory name")
+    root = PROJECTS_ROOT.resolve()
     p = PROJECTS_ROOT / project_id
+    resolved = p.resolve()
+    if resolved.parent != root:
+        raise ValueError("project_id resolves outside projects root")
+    return p
+
+
+def project_dir(project_id: str) -> Path:
+    p = project_path(project_id)
     if not p.exists():
         raise FileNotFoundError(f"项目不存在：{p}")
     return p
@@ -122,7 +134,7 @@ def list_projects(limit: int = 100) -> list[dict]:
 
 
 def write_manifest(project_id: str, manifest: dict):
-    p = PROJECTS_ROOT / project_id / "manifest.json"
+    p = project_path(project_id) / "manifest.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 

@@ -1,0 +1,1226 @@
+"""Interactive-drama production canvas and asset generation jobs."""
+
+from __future__ import annotations
+
+import json
+import hashlib
+import re
+import threading
+import time
+import uuid
+from collections import deque
+from html import escape
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from . import film_sdk
+from . import workspace as ws
+
+
+ASSET_MANIFEST_SCHEMA = "vibefilming.asset_manifest.v1"
+CANVAS_SCHEMA = "vibefilming.interactive_story_canvas.v1"
+ASSET_ACTIONS = {"common", "node_image", "node_video", "batch_images", "batch_videos"}
+_JOB_LOCK = threading.RLock()
+_MANIFEST_LOCK = threading.RLock()
+_RUNNING_JOBS: dict[tuple[str, str, str, str], str] = {}
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"JSON root must be an object: {path}")
+    return data
+
+
+def _asset_file(project_dir: Path, value: Any) -> Path | None:
+    if not value:
+        return None
+    path = Path(str(value))
+    if not path.is_absolute():
+        path = project_dir / path
+    try:
+        path.resolve().relative_to(project_dir.resolve())
+    except ValueError:
+        return None
+    return path if path.is_file() else None
+
+
+def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex}")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _description(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("description", "profile", "appearance", "setting", "prompt"):
+            if value.get(key):
+                return str(value[key]).strip()
+        return json.dumps(value, ensure_ascii=False)
+    return str(value or "").strip()
+
+
+def _named_entries(value: Any) -> list[tuple[str, str]]:
+    if isinstance(value, dict):
+        return [(str(key), _description(item)) for key, item in value.items()]
+    if isinstance(value, list):
+        entries: list[tuple[str, str]] = []
+        for index, item in enumerate(value, start=1):
+            if isinstance(item, dict):
+                key = str(item.get("id") or item.get("name") or index)
+            else:
+                key = str(index)
+            entries.append((key, _description(item)))
+        return entries
+    return []
+
+
+def _common_asset_specs(bible: dict[str, Any]) -> list[dict[str, str]]:
+    style = _description(bible.get("visual_style")) or "写实电影感，统一角色造型、空间方向和色彩。"
+    specs: list[dict[str, str]] = []
+    labels = {
+        "characters": ("character", "角色"),
+        "locations": ("location", "场景"),
+        "props": ("prop", "道具"),
+    }
+    for section, (kind, label) in labels.items():
+        for key, description in _named_entries(bible.get(section)):
+            prompt_prefix = {
+                "character": "角色设定参考图，完整展示稳定的身份、脸、体型、服装和配饰",
+                "location": "场景设定参考图，清楚展示空间结构、入口、光源和关键陈设",
+                "prop": "关键道具设定参考图，清楚展示轮廓、材质、颜色和可识别细节",
+            }[kind]
+            specs.append({
+                "id": f"{kind}:{key}",
+                "kind": kind,
+                "title": key,
+                "description": description,
+                "prompt": f"{prompt_prefix}。{label}：{key}。设定：{description}。统一视觉风格：{style}",
+            })
+    specs.append({
+        "id": "style:visual_style",
+        "kind": "style",
+        "title": "视觉风格",
+        "description": style,
+        "prompt": f"互动短剧视觉风格参考板，展示统一的光线、色彩、镜头质感与材质基准。{style}",
+    })
+    return specs
+
+
+def _node_prompts(node_id: str, node: dict[str, Any], bible: dict[str, Any]) -> tuple[str, str]:
+    requirements = node.get("asset_requirements") if isinstance(node.get("asset_requirements"), dict) else {}
+    scene = _description(requirements.get("scene")) or node.get("subtitle") or node.get("title") or node_id
+    style = _description(bible.get("visual_style"))
+    dialogue = _description(node.get("dialogue"))
+    image_prompt = (
+        f"互动短剧场景关键帧。节点：{node.get('title') or node_id}。"
+        f"剧情：{node.get('subtitle') or ''}。画面：{scene}。情绪：{node.get('mood') or ''}。"
+        f"保持公共角色、场景和道具设定一致。视觉风格：{style}"
+    )
+    video_prompt = (
+        f"基于节点场景图生成一段完整互动短剧场景。节点：{node.get('title') or node_id}。"
+        f"剧情：{node.get('subtitle') or ''}。动作与环境：{scene}。情绪：{node.get('mood') or ''}。"
+        f"对白：{dialogue or '无对白，仅保留符合场景的环境音和动作声。'}"
+        "保持人物身份、服装、道具、空间方向和光线连续，不改变公共设定。"
+    )
+    return image_prompt, video_prompt
+
+
+def ensure_asset_manifest(project_dir: Path) -> dict[str, Any]:
+    with _MANIFEST_LOCK:
+        return _ensure_asset_manifest_unlocked(project_dir)
+
+
+def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
+    project_dir = Path(project_dir).resolve()
+    story = _read_json(project_dir / "story_graph.json")
+    bible = _read_json(project_dir / "drama_bible.json")
+    path = project_dir / "asset_manifest.json"
+    manifest = _read_json(path) if path.exists() else {
+        "schema": ASSET_MANIFEST_SCHEMA,
+        "status": "pending",
+        "consistency_bible": {},
+        "nodes": {},
+    }
+    if manifest.get("schema") != ASSET_MANIFEST_SCHEMA:
+        raise ValueError(f"asset manifest schema must be {ASSET_MANIFEST_SCHEMA}")
+
+    existing_common = manifest.get("common_assets") if isinstance(manifest.get("common_assets"), dict) else {}
+    normalized_common: dict[str, dict[str, Any]] = {}
+    for spec in _common_asset_specs(bible):
+        previous = existing_common.get(spec["id"]) if isinstance(existing_common.get(spec["id"]), dict) else {}
+        image = str(previous.get("image") or "")
+        if image and _asset_file(project_dir, image) is None:
+            image = ""
+        status = str(previous.get("status") or ("done" if image else "pending"))
+        if not image and status == "done":
+            status = "pending"
+        normalized_common[spec["id"]] = {
+            **spec,
+            **previous,
+            "status": status,
+            "image": image,
+            "error": str(previous.get("error") or ""),
+        }
+    manifest["common_assets"] = normalized_common
+
+    common_ids = set(normalized_common)
+    existing_nodes = manifest.get("nodes") if isinstance(manifest.get("nodes"), dict) else {}
+    normalized_nodes: dict[str, dict[str, Any]] = {}
+    for node_id, raw_node in (story.get("nodes") or {}).items():
+        node = raw_node if isinstance(raw_node, dict) else {}
+        previous = existing_nodes.get(node_id) if isinstance(existing_nodes.get(node_id), dict) else {}
+        poster = str(previous.get("poster") or "")
+        video = str(previous.get("video") or "")
+        if poster and _asset_file(project_dir, poster) is None:
+            poster = ""
+        if video and _asset_file(project_dir, video) is None:
+            video = ""
+        status = str(previous.get("status") or "pending")
+        image_job = previous.get("image_job") if isinstance(previous.get("image_job"), dict) else {}
+        video_job = previous.get("video_job") if isinstance(previous.get("video_job"), dict) else {}
+        image_job_status = str(image_job.get("status") or "")
+        video_job_status = str(video_job.get("status") or "")
+        if image_job_status in {"queued", "running", "submitting"}:
+            status = "image_running"
+        elif video_job_status in {"queued", "running", "submitting"}:
+            status = "video_running"
+        elif status == "failed" or image_job_status == "failed" or video_job_status == "failed":
+            status = "failed"
+        elif video:
+            status = "done"
+        elif poster:
+            status = "image_ready"
+        elif status in {"skipped", "missing", "unknown", "image_ready", "done"}:
+            status = "pending"
+        refs = (node.get("asset_requirements") or {}).get("continuity_refs") or []
+        selected = []
+        unresolved = []
+        for ref in refs:
+            suffix = str(ref).lower()
+            matched = False
+            for common_id in common_ids:
+                if common_id.split(":", 1)[-1].lower() == suffix and common_id not in selected:
+                    selected.append(common_id)
+                    matched = True
+            if not matched:
+                unresolved.append(str(ref))
+        if "style:visual_style" in common_ids and "style:visual_style" not in selected:
+            selected.append("style:visual_style")
+        previous_refs = previous.get("reference_assets") if isinstance(previous.get("reference_assets"), list) else []
+        reference_assets = [*previous_refs]
+        reference_assets.extend(asset_id for asset_id in selected if asset_id not in reference_assets)
+        image_prompt, video_prompt = _node_prompts(node_id, node, bible)
+        normalized_nodes[node_id] = {
+            **previous,
+            "status": status,
+            "poster": poster,
+            "video": video,
+            "image_prompt": str(previous.get("image_prompt") or image_prompt),
+            "video_prompt": str(previous.get("video_prompt") or video_prompt),
+            "reference_assets": reference_assets,
+            "unresolved_references": unresolved,
+            "image_job": image_job,
+            "video_job": video_job,
+            "error": str(previous.get("error") or ""),
+        }
+    manifest["nodes"] = normalized_nodes
+    manifest["status"] = "done" if normalized_nodes and all(item.get("video") for item in normalized_nodes.values()) else "pending"
+    manifest["story_title"] = story.get("title") or bible.get("title") or manifest.get("story_title") or "互动短剧"
+    _write_json_atomic(path, manifest)
+    return manifest
+
+
+def _story_depths(story: dict[str, Any]) -> dict[str, int]:
+    nodes = story.get("nodes") if isinstance(story.get("nodes"), dict) else {}
+    start = story.get("start_node")
+    depths: dict[str, int] = {start: 0} if start in nodes else {}
+    queue: deque[str] = deque([start] if start in nodes else [])
+    while queue:
+        node_id = queue.popleft()
+        for choice in nodes.get(node_id, {}).get("choices") or []:
+            target = choice.get("next") if isinstance(choice, dict) else None
+            candidate = depths[node_id] + 1
+            if target in nodes and (target not in depths or candidate < depths[target]):
+                depths[target] = candidate
+                queue.append(target)
+    fallback = max(depths.values(), default=-1) + 1
+    for node_id in nodes:
+        depths.setdefault(node_id, fallback)
+    return depths
+
+
+def _project_media_url(project_id: str, project_dir: Path, value: Any) -> str:
+    if not value:
+        return ""
+    path = Path(str(value))
+    if path.is_absolute():
+        try:
+            path = path.resolve().relative_to(project_dir.resolve())
+        except ValueError:
+            return ""
+    rel = path.as_posix().lstrip("/")
+    return f"/project/{quote(project_id, safe='')}/{quote(rel, safe='/')}"
+
+
+def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> dict[str, Any]:
+    project_dir = Path(project_dir).resolve()
+    manifest = _read_json(project_dir / "manifest.json")
+    story = _read_json(project_dir / "story_graph.json")
+    bible = _read_json(project_dir / "drama_bible.json")
+    assets = ensure_asset_manifest(project_dir)
+    project_id = project_id or str(manifest.get("project_id") or project_dir.name)
+    depths = _story_depths(story)
+
+    projected_nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    for order, (node_id, raw_node) in enumerate((story.get("nodes") or {}).items()):
+        node = raw_node if isinstance(raw_node, dict) else {}
+        asset = dict((assets.get("nodes") or {}).get(node_id) or {})
+        asset["missing_reference_assets"] = _missing_common_asset_ids(project_dir, assets, asset)
+        asset["poster_url"] = _project_media_url(project_id, project_dir, asset.get("poster"))
+        asset["video_url"] = _project_media_url(project_id, project_dir, asset.get("video"))
+        projected_nodes.append({
+            "id": node_id,
+            "depth": depths[node_id],
+            "order": order,
+            "title": node.get("title") or node_id,
+            "subtitle": node.get("subtitle") or "",
+            "dialogue": node.get("dialogue") or "",
+            "duration": node.get("duration") or 8,
+            "mood": node.get("mood") or "",
+            "ending": node.get("ending"),
+            "choices": node.get("choices") or [],
+            "asset_requirements": node.get("asset_requirements") or {},
+            "asset": asset,
+        })
+        for choice in node.get("choices") or []:
+            if not isinstance(choice, dict) or choice.get("next") not in (story.get("nodes") or {}):
+                continue
+            edges.append({
+                "id": str(choice.get("id") or f"{node_id}:{choice.get('next')}"),
+                "source": node_id,
+                "target": choice["next"],
+                "label": str(choice.get("text") or "继续"),
+                "condition": choice.get("condition") or {},
+                "effects": choice.get("effects") or {},
+            })
+
+    common_assets = []
+    for item in (assets.get("common_assets") or {}).values():
+        projected = dict(item)
+        projected["image_url"] = _project_media_url(project_id, project_dir, projected.get("image"))
+        common_assets.append(projected)
+    node_assets = list((assets.get("nodes") or {}).values())
+    public_ready = bool(common_assets) and all(item.get("image") for item in common_assets)
+    return {
+        "schema": CANVAS_SCHEMA,
+        "project": {
+            "project_id": project_id,
+            "brief": manifest.get("brief") or "",
+            "title": story.get("title") or bible.get("title") or project_id,
+            "template_id": story.get("template_id") or (manifest.get("interactive_game") or {}).get("template_id") or "",
+            "phases": manifest.get("phases") or {},
+        },
+        "public_settings": {
+            "logline": bible.get("logline") or story.get("logline") or "",
+            "theme": bible.get("theme") or "",
+            "visual_style": bible.get("visual_style") or "",
+            "characters": bible.get("characters") or {},
+            "locations": bible.get("locations") or {},
+            "props": bible.get("props") or {},
+            "variables": bible.get("variables") or {},
+            "ending_intent": bible.get("ending_intent") or {},
+        },
+        "common_assets": common_assets,
+        "nodes": projected_nodes,
+        "edges": edges,
+        "readiness": {
+            "public_ready": public_ready,
+            "common_total": len(common_assets),
+            "common_done": sum(bool(item.get("image")) for item in common_assets),
+            "posters_done": sum(bool(item.get("poster")) for item in node_assets),
+            "videos_done": sum(bool(item.get("video")) for item in node_assets),
+            "nodes_total": len(projected_nodes),
+        },
+    }
+
+
+def _safe_name(value: str) -> str:
+    raw = str(value)
+    text = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", raw).strip("_") or "asset"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    return f"{text[:89]}_{digest}"
+
+
+def _relative_path(project_dir: Path, path: Path | str) -> str:
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(project_dir.resolve()).as_posix()
+    except ValueError as exc:
+        raise ValueError(f"generated asset is outside project root: {resolved}") from exc
+
+
+def _missing_common_asset_ids(
+    project_dir: Path,
+    assets: dict[str, Any],
+    node_asset: dict[str, Any],
+) -> list[str]:
+    common = assets.get("common_assets") if isinstance(assets.get("common_assets"), dict) else {}
+    selected = node_asset.get("reference_assets") or list(common.keys())
+    missing = [f"未定义:{ref}" for ref in node_asset.get("unresolved_references") or []]
+    for asset_id in selected:
+        item = common.get(asset_id) if isinstance(common.get(asset_id), dict) else {}
+        image = item.get("image")
+        if item.get("status") != "done" or not image:
+            missing.append(str(asset_id))
+            continue
+        if _asset_file(project_dir, image) is None:
+            missing.append(str(asset_id))
+    return missing
+
+
+def _selected_common_paths(
+    project_dir: Path,
+    assets: dict[str, Any],
+    node_asset: dict[str, Any],
+) -> list[str]:
+    common = assets.get("common_assets") if isinstance(assets.get("common_assets"), dict) else {}
+    selected = node_asset.get("reference_assets") or list(common.keys())
+    paths: list[str] = []
+    missing = _missing_common_asset_ids(project_dir, assets, node_asset)
+    if missing:
+        raise ValueError("请先生成公共设定素材：" + "、".join(missing))
+    for asset_id in selected:
+        item = common.get(asset_id) if isinstance(common.get(asset_id), dict) else {}
+        image = item.get("image")
+        if not image:
+            continue
+        path = Path(str(image))
+        if not path.is_absolute():
+            path = project_dir / path
+        paths.append(str(path.resolve()))
+    if not paths:
+        raise ValueError("请先生成至少一个公共设定素材")
+    return paths
+
+
+def _set_common_state(
+    project_dir: Path,
+    asset_id: str,
+    **changes: Any,
+) -> dict[str, Any]:
+    with _MANIFEST_LOCK:
+        assets = ensure_asset_manifest(project_dir)
+        item = (assets.get("common_assets") or {}).get(asset_id)
+        if not isinstance(item, dict):
+            raise ValueError(f"unknown common asset: {asset_id}")
+        item.update(changes)
+        _write_json_atomic(project_dir / "asset_manifest.json", assets)
+        return assets
+
+
+def _set_node_state(
+    project_dir: Path,
+    node_id: str,
+    **changes: Any,
+) -> dict[str, Any]:
+    with _MANIFEST_LOCK:
+        assets = ensure_asset_manifest(project_dir)
+        item = (assets.get("nodes") or {}).get(node_id)
+        if not isinstance(item, dict):
+            raise ValueError(f"unknown story node: {node_id}")
+        item.update(changes)
+        assets["status"] = "done" if all(node.get("video") for node in assets["nodes"].values()) else "pending"
+        _write_json_atomic(project_dir / "asset_manifest.json", assets)
+        return assets
+
+
+def _generate_common_asset(
+    project_dir: Path,
+    asset_id: str,
+    image_generator: Any,
+) -> str:
+    assets = ensure_asset_manifest(project_dir)
+    item = (assets.get("common_assets") or {}).get(asset_id)
+    if not isinstance(item, dict):
+        raise ValueError(f"unknown common asset: {asset_id}")
+    output = project_dir / "entities" / "interactive_common" / f"{_safe_name(asset_id)}.png"
+    _set_common_state(project_dir, asset_id, status="running", error="")
+    try:
+        result = image_generator(
+            item["prompt"],
+            output,
+            reference_images=None,
+            size="2560x1440",
+            watermark=True,
+        )
+        generated = Path(str(result.get("path") or output))
+        if not generated.is_file():
+            raise RuntimeError(f"image generator did not write output: {generated}")
+        rel = _relative_path(project_dir, generated)
+        _set_common_state(project_dir, asset_id, status="done", image=rel, error="")
+        return rel
+    except Exception as exc:
+        _set_common_state(project_dir, asset_id, status="failed", error=str(exc))
+        raise
+
+
+def _generate_node_image(
+    project_dir: Path,
+    node_id: str,
+    image_generator: Any,
+) -> str:
+    assets = ensure_asset_manifest(project_dir)
+    node_asset = (assets.get("nodes") or {}).get(node_id)
+    if not isinstance(node_asset, dict):
+        raise ValueError(f"unknown story node: {node_id}")
+    references = _selected_common_paths(project_dir, assets, node_asset)[:14]
+    output = project_dir / "shots" / "interactive" / f"{_safe_name(node_id)}_poster.png"
+    _set_node_state(
+        project_dir,
+        node_id,
+        status="image_running",
+        video="",
+        error="",
+        image_job={"status": "running", "started_at": time.time()},
+        video_job={},
+    )
+    try:
+        result = image_generator(
+            node_asset["image_prompt"],
+            output,
+            reference_images=references,
+            size="2560x1440",
+            watermark=True,
+        )
+        generated = Path(str(result.get("path") or output))
+        if not generated.is_file():
+            raise RuntimeError(f"image generator did not write output: {generated}")
+        rel = _relative_path(project_dir, generated)
+        _set_node_state(
+            project_dir,
+            node_id,
+            status="image_ready",
+            poster=rel,
+            error="",
+            image_job={"status": "done", "finished_at": time.time()},
+        )
+        return rel
+    except Exception as exc:
+        _set_node_state(
+            project_dir,
+            node_id,
+            status="failed",
+            error=str(exc),
+            image_job={"status": "failed", "finished_at": time.time(), "error": str(exc)},
+        )
+        raise
+
+
+def _generate_node_video(
+    project_dir: Path,
+    node_id: str,
+    video_submitter: Any,
+    video_waiter: Any,
+) -> str:
+    story = _read_json(project_dir / "story_graph.json")
+    assets = ensure_asset_manifest(project_dir)
+    node_asset = (assets.get("nodes") or {}).get(node_id)
+    node = (story.get("nodes") or {}).get(node_id)
+    if not isinstance(node_asset, dict) or not isinstance(node, dict):
+        raise ValueError(f"unknown story node: {node_id}")
+    poster = node_asset.get("poster")
+    if not poster:
+        raise ValueError(f"节点 {node_id} 还没有场景图，请先生成场景图")
+    poster_path = Path(str(poster))
+    if not poster_path.is_absolute():
+        poster_path = project_dir / poster_path
+    if not poster_path.is_file():
+        raise ValueError(f"节点 {node_id} 的场景图文件不存在，请重新生成场景图")
+    public_refs = _selected_common_paths(project_dir, assets, node_asset)
+    references = [str(poster_path.resolve()), *public_refs][:9]
+    duration = max(4, min(15, int(node.get("duration") or 8)))
+    output = project_dir / "shots" / "interactive" / f"{_safe_name(node_id)}.mp4"
+    _set_node_state(
+        project_dir,
+        node_id,
+        status="video_running",
+        error="",
+        video_job={"status": "submitting", "started_at": time.time()},
+    )
+    try:
+        submitted = video_submitter(
+            node_asset["video_prompt"],
+            reference_images=references,
+            duration=duration,
+            generate_audio=True,
+            resolution="720p",
+            ratio="16:9",
+        )
+        task_id = str(submitted.get("task_id") or "")
+        if not task_id:
+            raise RuntimeError("video generator did not return task_id")
+        _set_node_state(
+            project_dir,
+            node_id,
+            status="video_running",
+            video_job={"status": "running", "task_id": task_id, "started_at": time.time()},
+        )
+        result = video_waiter(task_id, output, timeout=900, poll_interval=5)
+        generated = Path(str(result.get("path") or output))
+        if not generated.is_file():
+            raise RuntimeError(f"video generator did not write output: {generated}")
+        rel = _relative_path(project_dir, generated)
+        _set_node_state(
+            project_dir,
+            node_id,
+            status="done",
+            video=rel,
+            error="",
+            video_job={"status": "done", "task_id": task_id, "finished_at": time.time()},
+        )
+        return rel
+    except Exception as exc:
+        current = ensure_asset_manifest(project_dir)["nodes"][node_id].get("video_job") or {}
+        _set_node_state(
+            project_dir,
+            node_id,
+            status="failed",
+            error=str(exc),
+            video_job={**current, "status": "failed", "finished_at": time.time(), "error": str(exc)},
+        )
+        raise
+
+
+def run_asset_action(
+    project_dir: Path,
+    action: str,
+    node_id: str | None = None,
+    common_asset_id: str | None = None,
+    image_generator: Any | None = None,
+    video_submitter: Any | None = None,
+    video_waiter: Any | None = None,
+) -> dict[str, Any]:
+    project_dir = Path(project_dir).resolve()
+    if action not in ASSET_ACTIONS:
+        raise ValueError(f"unknown asset action: {action}")
+    image_generator = image_generator or film_sdk.gen_image
+    video_submitter = video_submitter or film_sdk.submit_video_task
+    video_waiter = video_waiter or film_sdk.wait_video_task
+    assets = ensure_asset_manifest(project_dir)
+    completed: list[str] = []
+    failed: dict[str, str] = {}
+    skipped: dict[str, str] = {}
+
+    if action == "common":
+        targets = [common_asset_id] if common_asset_id else list((assets.get("common_assets") or {}).keys())
+        for asset_id in targets:
+            if not asset_id:
+                continue
+            try:
+                _generate_common_asset(project_dir, asset_id, image_generator)
+                completed.append(asset_id)
+            except Exception as exc:
+                failed[asset_id] = str(exc)
+    elif action == "node_image":
+        if not node_id:
+            raise ValueError("node_image requires node_id")
+        _generate_node_image(project_dir, node_id, image_generator)
+        completed.append(node_id)
+    elif action == "node_video":
+        if not node_id:
+            raise ValueError("node_video requires node_id")
+        _generate_node_video(project_dir, node_id, video_submitter, video_waiter)
+        completed.append(node_id)
+    elif action == "batch_images":
+        for current_id, item in (assets.get("nodes") or {}).items():
+            if item.get("poster"):
+                skipped[current_id] = "poster already exists"
+                continue
+            missing = _missing_common_asset_ids(project_dir, assets, item)
+            if missing:
+                skipped[current_id] = "请先生成公共设定素材：" + "、".join(missing)
+                continue
+            try:
+                _generate_node_image(project_dir, current_id, image_generator)
+                completed.append(current_id)
+            except Exception as exc:
+                failed[current_id] = str(exc)
+    elif action == "batch_videos":
+        for current_id, item in (assets.get("nodes") or {}).items():
+            if item.get("video"):
+                skipped[current_id] = "video already exists"
+                continue
+            if not item.get("poster"):
+                skipped[current_id] = "poster is required"
+                continue
+            try:
+                _generate_node_video(project_dir, current_id, video_submitter, video_waiter)
+                completed.append(current_id)
+            except Exception as exc:
+                failed[current_id] = str(exc)
+    return {
+        "action": action,
+        "node_id": node_id or "",
+        "common_asset_id": common_asset_id or "",
+        "status": "partial" if failed else "succeeded",
+        "completed": completed,
+        "failed": failed,
+        "skipped": skipped,
+    }
+
+
+def _job_path(project_id: str, job_id: str) -> Path:
+    if not re.fullmatch(r"[0-9A-Za-z_-]{1,100}", str(job_id or "")):
+        raise ValueError("job_id contains invalid characters")
+    return ws.project_dir(project_id) / "logs" / "interactive_asset_jobs" / f"{job_id}.json"
+
+
+def _write_job(job: dict[str, Any]) -> None:
+    _write_json_atomic(_job_path(job["project_id"], job["job_id"]), job)
+
+
+def read_asset_job(project_id: str, job_id: str) -> dict[str, Any]:
+    path = _job_path(project_id, job_id)
+    if not path.is_file():
+        raise FileNotFoundError(f"asset job not found: {job_id}")
+    job = _read_json(path)
+    with _JOB_LOCK:
+        if job.get("status") in {"queued", "running"} and job_id not in _RUNNING_JOBS.values():
+            message = "服务重启后无法恢复该素材任务，请重新提交。"
+            job.update({
+                "status": "failed",
+                "progress": 100,
+                "error": message,
+                "finished_at": time.time(),
+            })
+            _write_json_atomic(path, job)
+            _fail_asset_state_for_job(project_id, job, message)
+    return job
+
+
+def _job_scope(action: str, node_id: str | None, common_asset_id: str | None) -> tuple[str, str]:
+    if action == "common":
+        return "common", common_asset_id or "*"
+    return "node", node_id or "*"
+
+
+def _jobs_overlap(
+    existing: dict[str, Any],
+    action: str,
+    node_id: str | None,
+    common_asset_id: str | None,
+) -> bool:
+    existing_scope = _job_scope(
+        str(existing.get("action") or ""),
+        str(existing.get("node_id") or "") or None,
+        str(existing.get("common_asset_id") or "") or None,
+    )
+    requested_scope = _job_scope(action, node_id, common_asset_id)
+    if existing_scope[0] != requested_scope[0]:
+        return "common" in {existing_scope[0], requested_scope[0]}
+    return (
+        existing_scope[1] == "*"
+        or requested_scope[1] == "*"
+        or existing_scope[1] == requested_scope[1]
+    )
+
+
+def _fail_asset_state_for_job(project_id: str, job: dict[str, Any], message: str) -> None:
+    project_dir = ws.project_dir(project_id)
+    action = str(job.get("action") or "")
+    node_id = str(job.get("node_id") or "")
+    common_asset_id = str(job.get("common_asset_id") or "")
+    with _MANIFEST_LOCK:
+        assets = ensure_asset_manifest(project_dir)
+        if action == "common":
+            common = assets.get("common_assets") or {}
+            targets = [common_asset_id] if common_asset_id else list(common)
+            for asset_id in targets:
+                item = common.get(asset_id)
+                if isinstance(item, dict) and (common_asset_id or item.get("status") == "running"):
+                    item.update({"status": "failed", "error": message})
+        else:
+            nodes = assets.get("nodes") or {}
+            is_image = action in {"node_image", "batch_images"}
+            field = "image_job" if is_image else "video_job"
+            running_status = "image_running" if is_image else "video_running"
+            targets = [node_id] if node_id else list(nodes)
+            for current_id in targets:
+                item = nodes.get(current_id)
+                if not isinstance(item, dict):
+                    continue
+                stage = item.get(field) if isinstance(item.get(field), dict) else {}
+                if node_id or item.get("status") == running_status or stage.get("status") in {"queued", "running", "submitting"}:
+                    item.update({
+                        "status": "failed",
+                        "error": message,
+                        field: {**stage, "status": "failed", "error": message, "finished_at": time.time()},
+                    })
+        _write_json_atomic(project_dir / "asset_manifest.json", assets)
+
+
+def _reconcile_asset_jobs(project_id: str) -> None:
+    jobs_dir = ws.project_dir(project_id) / "logs" / "interactive_asset_jobs"
+    if not jobs_dir.is_dir():
+        return
+    live_ids = set(_RUNNING_JOBS.values())
+    for path in jobs_dir.glob("*.json"):
+        try:
+            job = _read_json(path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if job.get("status") not in {"queued", "running"} or job.get("job_id") in live_ids:
+            continue
+        message = "服务重启后无法恢复该素材任务，请重新提交。"
+        job.update({
+            "status": "failed",
+            "progress": 100,
+            "error": message,
+            "finished_at": time.time(),
+        })
+        _write_json_atomic(path, job)
+        _fail_asset_state_for_job(project_id, job, message)
+
+
+def start_asset_job(
+    project_id: str,
+    action: str,
+    node_id: str | None = None,
+    common_asset_id: str | None = None,
+) -> dict[str, Any]:
+    if action not in ASSET_ACTIONS:
+        raise ValueError(f"unknown asset action: {action}")
+    project_dir = ws.project_dir(project_id)
+    if not project_dir.is_dir():
+        raise FileNotFoundError(f"project not found: {project_id}")
+    if action in {"node_image", "node_video"} and not node_id:
+        raise ValueError(f"{action} requires node_id")
+    assets = ensure_asset_manifest(project_dir)
+    if node_id and node_id not in (assets.get("nodes") or {}):
+        raise ValueError(f"unknown story node: {node_id}")
+    if common_asset_id and common_asset_id not in (assets.get("common_assets") or {}):
+        raise ValueError(f"unknown common asset: {common_asset_id}")
+    key = (project_id, action, node_id or "", common_asset_id or "")
+    with _JOB_LOCK:
+        _reconcile_asset_jobs(project_id)
+        for running_key, running_id in list(_RUNNING_JOBS.items()):
+            if running_key[0] != project_id:
+                continue
+            try:
+                running = read_asset_job(project_id, running_id)
+            except FileNotFoundError:
+                _RUNNING_JOBS.pop(running_key, None)
+                continue
+            if running.get("status") not in {"queued", "running"}:
+                _RUNNING_JOBS.pop(running_key, None)
+                continue
+            if _jobs_overlap(running, action, node_id, common_asset_id):
+                raise RuntimeError(f"asset job already running: {running_id}")
+        job = {
+            "schema": "vibefilming.interactive_asset_job.v1",
+            "job_id": uuid.uuid4().hex,
+            "project_id": project_id,
+            "action": action,
+            "node_id": node_id or "",
+            "common_asset_id": common_asset_id or "",
+            "status": "queued",
+            "progress": 0,
+            "created_at": time.time(),
+            "result": None,
+            "error": "",
+        }
+        _RUNNING_JOBS[key] = job["job_id"]
+        _write_job(job)
+
+    def worker() -> None:
+        try:
+            job.update({"status": "running", "progress": 5, "started_at": time.time()})
+            _write_job(job)
+            result = run_asset_action(project_dir, action, node_id=node_id, common_asset_id=common_asset_id)
+            job.update({
+                "status": "partial" if result.get("failed") else "succeeded",
+                "progress": 100,
+                "result": result,
+                "finished_at": time.time(),
+            })
+        except Exception as exc:
+            job.update({"status": "failed", "progress": 100, "error": str(exc), "finished_at": time.time()})
+        finally:
+            _write_job(job)
+            with _JOB_LOCK:
+                _RUNNING_JOBS.pop(key, None)
+
+    threading.Thread(target=worker, daemon=True, name=f"asset-{job['job_id'][:8]}").start()
+    return dict(job)
+
+
+def render_story_canvas(project_id: str) -> str:
+    project_dir = ws.project_dir(project_id)
+    if not project_dir.is_dir():
+        raise FileNotFoundError(f"project not found: {project_id}")
+    payload = build_canvas_payload(project_dir, project_id=project_id)
+    payload_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    encoded_project = quote(project_id, safe="")
+    project_id_json = json.dumps(project_id, ensure_ascii=False).replace("</", "<\\/")
+    title = escape(str(payload["project"]["title"]))
+    template = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__TITLE__ · 剧情制作画布</title>
+  <style>
+    :root {
+      --bg: #f4f5f6;
+      --surface: #ffffff;
+      --surface-soft: #f8f9fa;
+      --line: #dfe3e7;
+      --line-strong: #c8ced5;
+      --text: #202326;
+      --muted: #747b83;
+      --cyan: #19a7c8;
+      --orange: #ed7543;
+      --green: #16865b;
+      --red: #c74343;
+      --yellow: #9a6a08;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+    body { background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, "PingFang SC", sans-serif; }
+    button, input, textarea { font: inherit; letter-spacing: 0; }
+    button { cursor: pointer; }
+    .topbar {
+      height: 58px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+      position: relative;
+      z-index: 20;
+    }
+    .brand { min-width: 220px; }
+    .brand strong { display: block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+    .brand span { color: var(--muted); font-size: 11px; }
+    .summary { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+    .summary b { color: var(--text); font-weight: 700; }
+    .toolbar { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+    .command {
+      min-height: 34px;
+      padding: 0 11px;
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 650;
+    }
+    .command:hover { border-color: var(--cyan); color: #087a94; }
+    .command.primary { border-color: #22272b; background: #22272b; color: #fff; }
+    .command:disabled { cursor: wait; opacity: .5; }
+    .workspace { height: calc(100vh - 58px); display: grid; grid-template-columns: 258px minmax(0, 1fr); }
+    .sidebar { min-width: 0; overflow: auto; border-right: 1px solid var(--line); background: var(--surface); }
+    .side-section { padding: 15px 14px; border-bottom: 1px solid var(--line); }
+    .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .section-head h2 { margin: 0; font-size: 13px; }
+    .section-head span { color: var(--muted); font-size: 11px; }
+    .setting { padding: 8px 0; border-top: 1px solid #edf0f2; }
+    .setting:first-of-type { border-top: 0; }
+    .setting label { display: block; color: var(--muted); font-size: 10px; font-weight: 700; margin-bottom: 4px; }
+    .setting p { margin: 0; font-size: 12px; line-height: 1.45; max-height: 56px; overflow: hidden; }
+    .asset-row { display: grid; grid-template-columns: 38px minmax(0, 1fr) 28px; gap: 8px; align-items: center; padding: 7px 0; border-top: 1px solid #edf0f2; }
+    .asset-thumb { width: 38px; height: 38px; object-fit: cover; border: 1px solid var(--line); border-radius: 4px; background: #eef1f3; }
+    .asset-meta { min-width: 0; }
+    .asset-meta strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+    .asset-meta span { color: var(--muted); font-size: 10px; }
+    .mini-action { width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 4px; background: #fff; font-weight: 800; }
+    .outline { display: grid; gap: 2px; }
+    .outline button { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 6px; align-items: center; width: 100%; min-height: 31px; border: 0; background: transparent; border-radius: 4px; text-align: left; color: var(--text); font-size: 11px; }
+    .outline button:hover, .outline button.active { background: #eef6f8; }
+    .outline .index { color: var(--muted); text-align: right; }
+    .outline .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .viewport { position: relative; overflow: hidden; cursor: grab; background-color: #f7f8f9; background-image: radial-gradient(#d6dbe0 1px, transparent 1px); background-size: 20px 20px; }
+    .viewport.dragging { cursor: grabbing; user-select: none; }
+    .stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+    #edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; z-index: 1; }
+    #nodes { position: absolute; left: 0; top: 0; z-index: 2; }
+    .story-node { position: absolute; width: 264px; height: 238px; display: grid; grid-template-rows: 28px 136px 1fr; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); box-shadow: 0 5px 16px rgba(30,40,50,.08); overflow: hidden; transition: border-color .15s, box-shadow .15s; }
+    .story-node:hover, .story-node.active { border-color: var(--orange); box-shadow: 0 7px 22px rgba(30,40,50,.13); }
+    .node-head { display: flex; align-items: center; gap: 6px; padding: 0 9px; border-bottom: 1px solid #edf0f2; font-size: 11px; font-weight: 750; }
+    .node-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .node-head .node-index { color: var(--muted); }
+    .node-head .status { margin-left: auto; }
+    .node-media { position: relative; overflow: hidden; background: #edf0f2; }
+    .node-media img { width: 100%; height: 100%; display: block; object-fit: cover; }
+    .placeholder { width: 100%; height: 100%; display: grid; place-items: center; color: #9aa1a8; font-size: 11px; }
+    .node-body { padding: 8px 9px; min-width: 0; }
+    .node-body p { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.4; max-height: 29px; overflow: hidden; }
+    .node-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; font-size: 10px; color: var(--muted); }
+    .status { display: inline-flex; align-items: center; gap: 4px; font-size: 9px; color: var(--muted); }
+    .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #9aa1a8; }
+    .status.done::before, .status.image_ready::before { background: var(--green); }
+    .status.running::before, .status.image_running::before, .status.video_running::before { background: var(--cyan); }
+    .status.failed::before { background: var(--red); }
+    .edge { fill: none; stroke: var(--cyan); stroke-width: 1.6; }
+    .edge-label { fill: #4f6970; font-size: 10px; paint-order: stroke; stroke: #f7f8f9; stroke-width: 5px; stroke-linejoin: round; }
+    .zoom-controls { position: absolute; right: 14px; bottom: 14px; z-index: 8; display: grid; grid-template-columns: repeat(3, 34px); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; box-shadow: 0 4px 14px rgba(30,40,50,.1); }
+    .zoom-controls button { width: 34px; height: 32px; border: 0; border-right: 1px solid var(--line); background: #fff; font-size: 17px; }
+    .zoom-controls button:last-child { border-right: 0; }
+    .job-banner { position: absolute; left: 14px; bottom: 14px; z-index: 8; max-width: min(520px, calc(100% - 160px)); min-height: 34px; display: none; align-items: center; padding: 8px 11px; border: 1px solid var(--line); border-radius: 6px; background: #fff; box-shadow: 0 4px 14px rgba(30,40,50,.1); color: var(--muted); font-size: 11px; }
+    .job-banner.visible { display: flex; }
+    .drawer { position: fixed; top: 58px; right: 0; bottom: 0; width: min(390px, 100vw); z-index: 30; display: grid; grid-template-rows: auto minmax(0, 1fr); border-left: 1px solid var(--line); background: var(--surface); box-shadow: -14px 0 38px rgba(30,40,50,.13); transform: translateX(101%); transition: transform .2s ease; }
+    .drawer.open { transform: translateX(0); }
+    .drawer-head { display: grid; grid-template-columns: minmax(0, 1fr) 32px; gap: 10px; padding: 14px; border-bottom: 1px solid var(--line); }
+    .drawer-head h2 { margin: 0 0 4px; font-size: 15px; }
+    .drawer-head p { margin: 0; color: var(--muted); font-size: 11px; }
+    .close { width: 32px; height: 32px; border: 0; background: transparent; font-size: 21px; }
+    .drawer-body { overflow: auto; padding: 14px; }
+    .drawer-media { width: 100%; aspect-ratio: 16/9; display: block; object-fit: cover; border: 1px solid var(--line); border-radius: 6px; background: #eef1f3; }
+    .drawer-section { padding: 13px 0; border-bottom: 1px solid var(--line); }
+    .drawer-section h3 { margin: 0 0 8px; font-size: 11px; }
+    .drawer-section p { margin: 0; color: #4f555b; font-size: 11px; line-height: 1.55; white-space: pre-wrap; }
+    .choice-row { padding: 7px 0; border-top: 1px solid #edf0f2; font-size: 11px; }
+    .choice-row small { display: block; margin-top: 3px; color: var(--muted); }
+    .prompt { width: 100%; min-height: 92px; resize: vertical; border: 1px solid var(--line); border-radius: 5px; padding: 8px; color: #4f555b; background: var(--surface-soft); font: 10px/1.5 ui-monospace, monospace; }
+    .drawer-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+    .error { margin-top: 8px; color: var(--red); font-size: 10px; line-height: 1.45; }
+    @media (max-width: 820px) {
+      .summary { display: none; }
+      .workspace { grid-template-columns: 1fr; }
+      .sidebar { display: none; }
+      .toolbar .command:not(.primary) { display: none; }
+      .brand { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><strong id="project-title">__TITLE__</strong><span>互动剧制作画布</span></div>
+    <div id="summary" class="summary"></div>
+    <div class="toolbar">
+      <button class="command" data-action="common">生成公共设定</button>
+      <button class="command" data-action="batch_images">批量生成场景图</button>
+      <button class="command" data-action="batch_videos">批量生成视频</button>
+      <button id="refresh" class="command">刷新</button>
+      <button id="play" class="command primary">试玩</button>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar">
+      <section class="side-section">
+        <div class="section-head"><h2>公共设定</h2><span id="common-count"></span></div>
+        <div id="settings"></div>
+        <div id="common-assets"></div>
+      </section>
+      <section class="side-section">
+        <div class="section-head"><h2>剧情节点</h2><span id="node-count"></span></div>
+        <nav id="outline" class="outline"></nav>
+      </section>
+    </aside>
+    <main id="viewport" class="viewport">
+      <div id="stage" class="stage">
+        <svg id="edges"></svg>
+        <div id="nodes"></div>
+      </div>
+      <div class="zoom-controls">
+        <button id="zoom-out" title="缩小" aria-label="缩小">−</button>
+        <button id="fit" title="适合画布" aria-label="适合画布">⊙</button>
+        <button id="zoom-in" title="放大" aria-label="放大">+</button>
+      </div>
+      <div id="job-banner" class="job-banner"></div>
+    </main>
+  </div>
+  <aside id="drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-head"><div><h2 id="drawer-title"></h2><p id="drawer-subtitle"></p></div><button id="close" class="close" title="关闭" aria-label="关闭">×</button></div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+  <script id="initial-data" type="application/json">__PAYLOAD__</script>
+  <script>
+    const projectId = __PROJECT_ID_JSON__;
+    const payloadUrl = "/api/projects/__PROJECT_PATH_ID__/story-canvas";
+    const jobsUrl = "/api/projects/__PROJECT_PATH_ID__/asset-jobs";
+    let data = JSON.parse(document.getElementById("initial-data").textContent);
+    let positions = new Map();
+    let selectedId = "";
+    let view = {x: 34, y: 34, scale: 1};
+    let drag = null;
+    const $ = id => document.getElementById(id);
+
+    function esc(value) {
+      return String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+    }
+    function status(value) { return String(value || "pending").replace(/[^a-zA-Z0-9_-]/g, "_"); }
+    function media(item, className) {
+      if (item.video_url) return `<video class="${className}" src="${esc(item.video_url)}" controls preload="metadata"></video>`;
+      if (item.poster_url || item.image_url) return `<img class="${className}" src="${esc(item.poster_url || item.image_url)}" alt="">`;
+      return `<div class="${className} placeholder">待生成</div>`;
+    }
+    function setting(label, value) {
+      if (!value || (typeof value === "object" && !Object.keys(value).length)) return "";
+      const text = typeof value === "string" ? value : Object.entries(value).map(([k,v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+      return `<div class="setting"><label>${esc(label)}</label><p>${esc(text)}</p></div>`;
+    }
+    function renderSidebar() {
+      const s = data.public_settings || {};
+      $("settings").innerHTML = setting("故事梗概", s.logline) + setting("主题", s.theme) + setting("视觉风格", s.visual_style);
+      $("common-count").textContent = `${data.readiness.common_done}/${data.readiness.common_total}`;
+      $("common-assets").innerHTML = (data.common_assets || []).map(item => `
+        <div class="asset-row">
+          ${item.image_url ? `<img class="asset-thumb" src="${esc(item.image_url)}" alt="">` : `<div class="asset-thumb placeholder">${esc(item.kind.slice(0,1).toUpperCase())}</div>`}
+          <div class="asset-meta"><strong>${esc(item.title)}</strong><span class="status ${status(item.status)}">${esc(item.kind)} · ${esc(item.status)}</span></div>
+          <button class="mini-action" data-common="${esc(item.id)}" title="生成或重试" aria-label="生成或重试">↻</button>
+        </div>`).join("");
+      $("node-count").textContent = `${data.nodes.length} 场`;
+      $("outline").innerHTML = data.nodes.map((node, index) => `
+        <button data-goto="${esc(node.id)}" class="${node.id === selectedId ? "active" : ""}">
+          <span class="index">${index + 1}</span><span class="name">${esc(node.title)}</span><span class="status ${status(node.asset.status)}"></span>
+        </button>`).join("");
+      document.querySelectorAll("[data-common]").forEach(btn => btn.onclick = () => runAction("common", "", btn.dataset.common));
+      document.querySelectorAll("[data-goto]").forEach(btn => btn.onclick = () => focusNode(btn.dataset.goto));
+    }
+    function buildPositions() {
+      positions = new Map();
+      const levels = new Map();
+      data.nodes.forEach(node => {
+        if (!levels.has(node.depth)) levels.set(node.depth, []);
+        levels.get(node.depth).push(node);
+      });
+      const maxRows = Math.max(1, ...Array.from(levels.values()).map(items => items.length));
+      for (const [depth, items] of levels.entries()) {
+        items.sort((a,b) => a.order - b.order);
+        const offset = (maxRows - items.length) * 128;
+        items.forEach((node, index) => positions.set(node.id, {x: 70 + depth * 350, y: 60 + offset + index * 256}));
+      }
+      const maxDepth = Math.max(0, ...data.nodes.map(node => node.depth));
+      return {width: 180 + (maxDepth + 1) * 350, height: 140 + maxRows * 256};
+    }
+    function renderGraph() {
+      const size = buildPositions();
+      $("stage").style.width = `${size.width}px`;
+      $("stage").style.height = `${size.height}px`;
+      $("nodes").innerHTML = data.nodes.map((node, index) => {
+        const p = positions.get(node.id);
+        return `<article class="story-node ${node.id === selectedId ? "active" : ""}" data-node="${esc(node.id)}" style="left:${p.x}px;top:${p.y}px">
+          <div class="node-head"><span class="node-index">${index + 1}</span><strong>${esc(node.title)}</strong><span class="status ${status(node.asset.status)}">${esc(node.asset.status)}</span></div>
+          <div class="node-media">${media(node.asset, "")}</div>
+          <div class="node-body"><p>${esc(node.subtitle)}</p><div class="node-foot"><span>${node.duration}s · ${esc(node.mood)}</span><span>${node.ending ? "结局" : `${node.choices.length} 选择`}</span></div></div>
+        </article>`;
+      }).join("");
+      document.querySelectorAll("[data-node]").forEach(card => card.onclick = event => { event.stopPropagation(); openDrawer(card.dataset.node); });
+      drawEdges(size);
+      applyView();
+    }
+    function drawEdges(size) {
+      const svg = $("edges");
+      svg.setAttribute("width", size.width); svg.setAttribute("height", size.height);
+      svg.innerHTML = data.edges.map(edge => {
+        const a = positions.get(edge.source), b = positions.get(edge.target);
+        if (!a || !b) return "";
+        const x1 = a.x + 264, y1 = a.y + 119, x2 = b.x, y2 = b.y + 119;
+        const bend = Math.max(46, (x2 - x1) * .45);
+        const d = `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`;
+        const lx = (x1 + x2) / 2, ly = (y1 + y2) / 2 - 7;
+        return `<path class="edge" d="${d}"></path><text class="edge-label" x="${lx}" y="${ly}" text-anchor="middle">${esc(edge.label)}</text>`;
+      }).join("");
+    }
+    function renderSummary() {
+      const r = data.readiness;
+      $("summary").innerHTML = `<span>公共设定 <b>${r.common_done}/${r.common_total}</b></span><span>场景图 <b>${r.posters_done}/${r.nodes_total}</b></span><span>视频 <b>${r.videos_done}/${r.nodes_total}</b></span>`;
+    }
+    function renderAll() { renderSummary(); renderSidebar(); renderGraph(); if (selectedId) openDrawer(selectedId, false); }
+    function applyView() { $("stage").style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`; }
+    function setScale(next, originX, originY) {
+      const old = view.scale; next = Math.max(.35, Math.min(1.5, next));
+      const ratio = next / old; view.x = originX - (originX - view.x) * ratio; view.y = originY - (originY - view.y) * ratio; view.scale = next; applyView();
+    }
+    function fit() {
+      const box = $("viewport").getBoundingClientRect();
+      const sw = parseFloat($("stage").style.width) || 1200, sh = parseFloat($("stage").style.height) || 700;
+      view.scale = Math.max(.35, Math.min(1, Math.min((box.width - 60) / sw, (box.height - 60) / sh)));
+      view.x = Math.max(24, (box.width - sw * view.scale) / 2); view.y = Math.max(24, (box.height - sh * view.scale) / 2); applyView();
+    }
+    function focusNode(id) {
+      selectedId = id; const p = positions.get(id); if (!p) return;
+      const box = $("viewport").getBoundingClientRect(); view.x = box.width / 2 - (p.x + 132) * view.scale; view.y = box.height / 2 - (p.y + 119) * view.scale; applyView(); renderSidebar();
+      document.querySelectorAll("[data-node]").forEach(card => card.classList.toggle("active", card.dataset.node === id));
+    }
+    function openDrawer(id, refocus = true) {
+      const node = data.nodes.find(item => item.id === id); if (!node) return;
+      selectedId = id; if (refocus) focusNode(id);
+      $("drawer-title").textContent = node.title; $("drawer-subtitle").textContent = `${node.id} · ${node.duration}s · ${node.mood}`;
+      const choices = node.choices.map(choice => `<div class="choice-row"><strong>${esc(choice.text)}</strong><small>→ ${esc(choice.next)} ${choice.condition && Object.keys(choice.condition).length ? `· 条件 ${esc(JSON.stringify(choice.condition))}` : ""}</small></div>`).join("");
+      const missingRefs = node.asset.missing_reference_assets || [];
+      const referenceError = missingRefs.length ? `请先生成公共设定素材：${missingRefs.join("、")}` : "";
+      $("drawer-body").innerHTML = `
+        ${media(node.asset, "drawer-media")}
+        <section class="drawer-section"><h3>场景内容</h3><p>${esc(node.subtitle)}${node.dialogue ? `\n\n${esc(node.dialogue)}` : ""}</p></section>
+        <section class="drawer-section"><h3>${node.ending ? "结局" : "选择分支"}</h3>${choices || `<p>${esc(typeof node.ending === "string" ? node.ending : JSON.stringify(node.ending || {}))}</p>`}</section>
+        <section class="drawer-section"><h3>场景图 Prompt</h3><textarea class="prompt" readonly>${esc(node.asset.image_prompt)}</textarea></section>
+        <section class="drawer-section"><h3>视频 Prompt</h3><textarea class="prompt" readonly>${esc(node.asset.video_prompt)}</textarea><div class="drawer-actions"><button class="command" id="node-image" ${missingRefs.length ? "disabled" : ""}>${node.asset.poster ? "重新生成场景图" : "生成场景图"}</button><button class="command primary" id="node-video" ${node.asset.poster ? "" : "disabled"}>${node.asset.video ? "重新生成视频" : "生成视频"}</button></div>${referenceError ? `<div class="error">${esc(referenceError)}</div>` : ""}${node.asset.error ? `<div class="error">${esc(node.asset.error)}</div>` : ""}</section>`;
+      $("node-image").onclick = () => runAction("node_image", node.id);
+      $("node-video").onclick = () => runAction("node_video", node.id);
+      $("drawer").classList.add("open"); $("drawer").setAttribute("aria-hidden", "false");
+    }
+    function closeDrawer() { $("drawer").classList.remove("open"); $("drawer").setAttribute("aria-hidden", "true"); }
+    function showJob(text) { $("job-banner").textContent = text; $("job-banner").classList.add("visible"); }
+    async function refreshData() {
+      const response = await fetch(`${payloadUrl}?ts=${Date.now()}`, {cache:"no-store"});
+      const result = await response.json(); if (!response.ok) throw new Error(result.error || "画布刷新失败"); data = result; renderAll();
+    }
+    async function runAction(action, nodeId = "", commonAssetId = "") {
+      showJob("任务正在提交…");
+      const response = await fetch(jobsUrl, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({action, node_id:nodeId, common_asset_id:commonAssetId})});
+      const job = await response.json(); if (!response.ok) { showJob(job.error || "任务提交失败"); return; }
+      pollJob(job.job_id);
+    }
+    async function pollJob(jobId) {
+      while (true) {
+        const response = await fetch(`${jobsUrl}/${jobId}?ts=${Date.now()}`, {cache:"no-store"});
+        const job = await response.json();
+        const failed = Object.entries(job.result?.failed || {}).map(([id, reason]) => `${id}: ${reason}`);
+        const skipped = Object.entries(job.result?.skipped || {}).map(([id, reason]) => `${id}: ${reason}`);
+        const detail = [...failed, ...skipped].slice(0, 3).join("；");
+        showJob(`${job.action} · ${job.status} · ${job.progress || 0}%${job.error ? ` · ${job.error}` : ""}${detail ? ` · ${detail}` : ""}`);
+        await refreshData();
+        if (["succeeded","partial","failed"].includes(job.status)) break;
+        await new Promise(resolve => setTimeout(resolve, 1800));
+      }
+      setTimeout(() => $("job-banner").classList.remove("visible"), 5000);
+    }
+    async function openPlayer() {
+      const response = await fetch("/api/games/open", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({project_id:projectId})});
+      if (!response.ok) { const result = await response.json(); showJob(result.error || "无法打开试玩"); return; }
+      window.location.href = "/?play=1";
+    }
+    document.querySelectorAll("[data-action]").forEach(btn => btn.onclick = () => runAction(btn.dataset.action));
+    $("refresh").onclick = () => refreshData().catch(error => showJob(error.message));
+    $("play").onclick = openPlayer; $("close").onclick = closeDrawer;
+    $("zoom-in").onclick = () => setScale(view.scale + .1, $("viewport").clientWidth / 2, $("viewport").clientHeight / 2);
+    $("zoom-out").onclick = () => setScale(view.scale - .1, $("viewport").clientWidth / 2, $("viewport").clientHeight / 2);
+    $("fit").onclick = fit;
+    $("viewport").addEventListener("pointerdown", event => { if (event.target.closest(".story-node") || event.target.closest(".zoom-controls")) return; drag = {x:event.clientX, y:event.clientY, vx:view.x, vy:view.y}; $("viewport").setPointerCapture(event.pointerId); $("viewport").classList.add("dragging"); });
+    $("viewport").addEventListener("pointermove", event => { if (!drag) return; view.x = drag.vx + event.clientX - drag.x; view.y = drag.vy + event.clientY - drag.y; applyView(); });
+    function endDrag() { drag = null; $("viewport").classList.remove("dragging"); }
+    $("viewport").addEventListener("pointerup", endDrag); $("viewport").addEventListener("pointercancel", endDrag);
+    $("viewport").addEventListener("wheel", event => { event.preventDefault(); const rect = $("viewport").getBoundingClientRect(); if (event.ctrlKey || event.metaKey) setScale(view.scale * (event.deltaY > 0 ? .9 : 1.1), event.clientX - rect.left, event.clientY - rect.top); else { view.x -= event.deltaX; view.y -= event.deltaY; applyView(); } }, {passive:false});
+    window.addEventListener("resize", fit);
+    renderAll(); requestAnimationFrame(fit);
+  </script>
+</body>
+</html>"""
+    return (
+        template.replace("__TITLE__", title)
+        .replace("__PROJECT_ID_JSON__", project_id_json)
+        .replace("__PROJECT_PATH_ID__", encoded_project)
+        .replace("__PAYLOAD__", payload_json)
+    )

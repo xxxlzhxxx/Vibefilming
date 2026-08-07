@@ -47,14 +47,16 @@ def _config_get(*path, default=None):
 
 def get_ark_key() -> str:
     return (
-        _config_get("ark", "api_key", default="")
+        os.environ.get("ARK_API_KEY")
+        or _config_get("ark", "api_key", default="")
         or ""
     )
 
 
 def get_ark_base() -> str:
     return (
-        _config_get("ark", "api_base", default="")
+        os.environ.get("ARK_BASE_URL")
+        or _config_get("ark", "api_base", default="")
         or "https://ark.cn-beijing.volces.com/api/v3"
     )
 
@@ -69,8 +71,16 @@ def get_extra(name: str, default=None):
 
 
 def get_model(name: str, default: str) -> str:
+    environment_alias = {
+        "text": "ARK_DEFAULT_CHAT_MODEL",
+        "vlm": "ARK_DEFAULT_VLM_MODEL",
+        "image": "ARK_DEFAULT_IMAGE_MODEL",
+        "video": "ARK_DEFAULT_VIDEO_MODEL",
+    }.get(name)
     return (
-        _config_get("ark", "models", name, default="")
+        (os.environ.get(environment_alias) if environment_alias else "")
+        or (os.environ.get("ARK_MODEL") if name == "text" else "")
+        or _config_get("ark", "models", name, default="")
         or default
     )
 

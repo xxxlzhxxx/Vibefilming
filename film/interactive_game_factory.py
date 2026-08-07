@@ -122,8 +122,22 @@ def build_story_graph_from_brief(brief: str, template_id: str = "branching_cinem
                     "continuity_refs": ["protagonist", "main_location", "clue_object"],
                 },
                 "choices": [
-                    {"id": "share_clue", "text": "分享线索", "next": "ally_scene", "effects": {"trust": 1, "clue": 1}},
+                    {"id": "trace_clue", "text": "追查来源", "next": "clue_scene", "effects": {"clue": 1}},
                     {"id": "hide_clue", "text": "保留线索", "next": "risk_scene", "effects": {"clue": 1, "trust": -1}},
+                ],
+            },
+            "clue_scene": {
+                "title": "线索反转",
+                "subtitle": "新证据改变了事件的表面含义，也暴露出同伴掌握的信息。",
+                "duration": 9,
+                "mood": "认知反转 / 关系试探 / 真相逼近",
+                "asset_requirements": {
+                    "scene": "用可辨认的关键物件呈现线索反转，并延续调查场景的空间关系。",
+                    "continuity_refs": ["protagonist", "ally", "clue_object"],
+                },
+                "choices": [
+                    {"id": "share_discovery", "text": "公开发现", "next": "ally_scene", "effects": {"trust": 1, "clue": 1}},
+                    {"id": "test_theory", "text": "独自验证", "next": "risk_scene", "effects": {"courage": 1, "clue": 1}},
                 ],
             },
             "ally_scene": {
@@ -139,7 +153,7 @@ def build_story_graph_from_brief(brief: str, template_id: str = "branching_cinem
                     {
                         "id": "combine_plan",
                         "text": "合并计划",
-                        "next": "true_end",
+                        "next": "reveal_scene",
                         "effects": {"trust": 1},
                         "condition": {"trust": {"gte": 1}, "clue": {"gte": 1}},
                     },
@@ -159,11 +173,25 @@ def build_story_graph_from_brief(brief: str, template_id: str = "branching_cinem
                     {
                         "id": "take_risk",
                         "text": "继续冒险",
-                        "next": "true_end",
+                        "next": "reveal_scene",
                         "effects": {"courage": 1},
                         "condition": {"courage": {"gte": 2}},
                     },
                     {"id": "stop_loss", "text": "及时止损", "next": "bad_end", "effects": {"trust": -1}},
+                ],
+            },
+            "reveal_scene": {
+                "title": "真相揭晓",
+                "subtitle": "主角抵达事件核心，必须决定如何使用已经获得的真相。",
+                "duration": 11,
+                "mood": "谜底揭示 / 最终抉择 / 后果集中",
+                "asset_requirements": {
+                    "scene": "揭示核心真相，回收开场目标、关键线索和角色关系。",
+                    "continuity_refs": ["protagonist", "ally", "clue_object", "core_goal"],
+                },
+                "choices": [
+                    {"id": "finish_goal", "text": "完成目标", "next": "true_end", "effects": {"courage": 1}},
+                    {"id": "leave_question", "text": "保留秘密", "next": "open_end", "effects": {"clue": 1}},
                 ],
             },
             "true_end": {
@@ -209,12 +237,51 @@ def build_story_graph_from_brief(brief: str, template_id: str = "branching_cinem
     }
 
 
+def build_drama_bible_from_brief(brief: str, story_graph: dict[str, Any]) -> dict[str, Any]:
+    """Build the continuity and intent contract shared by all story branches."""
+    premise = brief.strip() or "一段互动悬疑短片"
+    return {
+        "schema": "vibefilming.drama_bible.v1",
+        "title": story_graph.get("title") or _safe_title(brief),
+        "logline": f"围绕「{premise}」，主角通过行动、信任与线索决定事件的结局。",
+        "theme": "真相的价值取决于人如何行动，以及愿意信任谁。",
+        "characters": {
+            "protagonist": "事件的直接参与者；外在目标明确，但会被选择逐步揭示真实动机。",
+            "ally": "掌握部分关键信息的潜在同伴；关系随 trust 状态变化。",
+            "opposing_force": "阻止主角接近真相的压力来源，可由人物、机构或环境承担。",
+        },
+        "locations": {
+            "main_location": f"承载「{premise}」主要事件的核心空间。",
+            "hidden_space": "用于揭示关键线索和最终真相的受限空间。",
+        },
+        "props": {
+            "core_goal": f"代表「{premise}」中主角必须完成或保护的核心目标。",
+            "clue_object": "能够反复出镜并推动判断变化的关键线索物件。",
+            "danger_sign": "风险逼近时出现的稳定视觉信号或警示物。",
+            "resolution": "完整结局中用于确认目标达成的结果物件。",
+            "unresolved_question": "开放结局中留下后续悬念的可识别线索。",
+            "cost": "代价结局中明确呈现损失后果的物件或状态标记。",
+        },
+        "visual_style": "写实电影感，清晰的空间关系与可复用角色造型；分支变化主要通过表演、光线和关键物件表达。",
+        "variables": {
+            "courage": {"initial": 0, "meaning": "主角承担风险并主动推进的程度"},
+            "trust": {"initial": 0, "meaning": "主角与同伴建立协作关系的程度"},
+            "clue": {"initial": 0, "meaning": "主角掌握并理解关键证据的程度"},
+        },
+        "ending_intent": {
+            "true": "行动、关系和线索得到完整回收。",
+            "open": "目标部分达成，同时保留可延展的新问题。",
+            "bad": "选择造成明确代价，让玩家理解失败的因果。",
+        },
+    }
+
+
 def build_placeholder_asset_manifest(story_graph: dict[str, Any]) -> dict[str, Any]:
     nodes = {
         node_id: {
             "status": "skipped",
             "video": "",
-            "notes": "普通游戏生产测试阶段跳过素材生成。",
+            "notes": "互动剧 story-only 阶段跳过素材生成。",
         }
         for node_id in story_graph.get("nodes", {}).keys()
     }
@@ -520,13 +587,22 @@ def write_game_canvas(project_dir: Path, manifest: dict[str, Any]) -> tuple[Path
     project_id = manifest["project_id"]
     phases = manifest.get("phases", {})
     game = manifest.get("interactive_game", {})
+    story_only = game.get("template_id") == "branching_cinema_v1" and not game.get("framework_entry")
+    if story_only:
+        generation_column = ("agent", "剧本生成", "生成树状分支剧本", phases.get("game_story", {}).get("status", "pending"))
+        test_column = ("test", "剧本测试", "结构校验 + 运行时校验", phases.get("drama_playtest", {}).get("status", "pending"))
+        assets_subtitle = "story-only 阶段跳过"
+    else:
+        generation_column = ("agent", "Codex Agent", "生成 game_framework", phases.get("game_framework", {}).get("status", "pending"))
+        test_column = ("test", "玩法测试", "结构测试 + 交互入口检查", phases.get("game_playtest", {}).get("status", "pending"))
+        assets_subtitle = "等待用户确认后开始"
     columns = [
         ("prompt", "用户输入", manifest.get("brief", ""), "done"),
         ("template", "玩法模板", game.get("template_id", ""), phases.get("game_template", {}).get("status", "pending")),
-        ("agent", "Codex Agent", "生成 game_framework", phases.get("game_framework", {}).get("status", "pending")),
-        ("test", "玩法测试", "结构测试 + 交互入口检查", phases.get("game_playtest", {}).get("status", "pending")),
+        generation_column,
+        test_column,
         ("canvas", "游戏画布", "框架产物和素材队列", phases.get("game_canvas", {}).get("status", "pending")),
-        ("assets", "素材生成", "等待用户确认后开始", phases.get("game_assets", {}).get("status", "pending")),
+        ("assets", "素材生成", assets_subtitle, phases.get("game_assets", {}).get("status", "pending")),
     ]
     graph = {
         "schema": "vibefilming.game_canvas.v1",
@@ -561,7 +637,7 @@ def create_plain_game_project(
         raise ValueError(f"unknown template_id: {template_id}")
 
     if project_id:
-        project_dir = ws.PROJECTS_ROOT / project_id
+        project_dir = ws.project_path(project_id)
         project_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
             "project_id": project_id,
@@ -583,36 +659,94 @@ def create_plain_game_project(
 
     template = _json_clone(interactive_runtime.GAME_TEMPLATES[template_id])
     story_graph = build_story_graph_from_brief(brief, template_id=template_id)
+    drama_bible = build_drama_bible_from_brief(brief, story_graph)
     asset_manifest = build_placeholder_asset_manifest(story_graph)
 
     template_path = project_dir / "game_template.json"
+    bible_path = project_dir / "drama_bible.json"
     story_path = project_dir / "story_graph.json"
     assets_path = project_dir / "asset_manifest.json"
     _write_json(template_path, template)
+    _write_json(bible_path, drama_bible)
     _write_json(story_path, story_graph)
     _write_json(assets_path, asset_manifest)
+
+    drama_spec = build_agent_spec(
+        brief,
+        _json_clone(GAME_DESIGN_TEMPLATES["branching_cinema"]),
+        project_dir,
+    )
+    drama_report = test_interactive_drama(project_dir, drama_spec)
+    runtime_issues = [
+        *interactive_runtime._validate_story_graph(story_graph, template),
+        *interactive_runtime._validate_asset_manifest(asset_manifest, story_graph, template),
+    ]
+    runtime_report = {
+        "schema": "vibefilming.runtime_story_validation.v1",
+        "status": "passed" if not runtime_issues else "failed",
+        "issues": runtime_issues,
+    }
+    runtime_report_path = project_dir / "runtime_story_validation.json"
+    _write_json(runtime_report_path, runtime_report)
 
     manifest = ws.read_manifest(project_id)
     manifest.setdefault("phases", {}).update({
         "game_template": {"status": "done", "path": str(template_path)},
         "game_story": {"status": "done", "path": str(story_path)},
+        "drama_playtest": {
+            "status": "done" if drama_report["status"] == "passed" else "failed",
+            "path": str(project_dir / "drama_playtest_report.json"),
+        },
+        "runtime_story_validation": {
+            "status": "done" if runtime_report["status"] == "passed" else "failed",
+            "path": str(runtime_report_path),
+        },
         "game_framework": {"status": "ready", "runtime": "film.interactive_runtime"},
         "game_assets": {"status": "skipped", "path": str(assets_path)},
     })
     manifest["interactive_game"] = {
+        "template_id": template_id,
         "template_path": str(template_path),
+        "drama_bible_path": str(bible_path),
         "story_graph_path": str(story_path),
         "asset_manifest_path": str(assets_path),
         "asset_generation": "skipped",
+        "framework_entry": "",
     }
+
+    if drama_report["status"] != "passed" or runtime_report["status"] != "passed":
+        ws.write_manifest(project_id, manifest)
+        raise RuntimeError(
+            "interactive drama validation failed; see drama_playtest_report.json "
+            "and runtime_story_validation.json"
+        )
+
+    canvas_graph_path = project_dir / "game_canvas.json"
+    canvas_path = project_dir / "game_canvas.html"
+    manifest["phases"]["game_canvas"] = {
+        "status": "done",
+        "path": str(canvas_path),
+        "graph_path": str(canvas_graph_path),
+    }
+    manifest["interactive_game"].update({
+        "canvas_path": str(canvas_path),
+        "canvas_graph_path": str(canvas_graph_path),
+    })
+    write_game_canvas(project_dir, manifest)
     ws.write_manifest(project_id, manifest)
 
     return {
         "project_id": project_id,
         "project_dir": str(project_dir),
+        "template_id": template_id,
         "template_path": str(template_path),
+        "drama_bible_path": str(bible_path),
         "story_graph_path": str(story_path),
         "asset_manifest_path": str(assets_path),
+        "runtime_validation_path": str(runtime_report_path),
+        "canvas_path": str(canvas_path),
+        "canvas_graph_path": str(canvas_graph_path),
+        "test_status": drama_report["status"],
         "node_count": len(story_graph["nodes"]),
     }
 
@@ -630,7 +764,7 @@ def create_agent_game_project(
 
     report("project", "正在创建互动短剧项目")
     if project_id:
-        project_dir = ws.PROJECTS_ROOT / project_id
+        project_dir = ws.project_path(project_id)
         project_dir.mkdir(parents=True, exist_ok=True)
         for sub in ("logs", "game_framework", "assets", "game"):
             (project_dir / sub).mkdir(parents=True, exist_ok=True)

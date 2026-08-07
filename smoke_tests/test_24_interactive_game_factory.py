@@ -12,6 +12,50 @@ from film import workspace as ws
 
 
 class InteractiveGameFactoryTest(unittest.TestCase):
+    def test_game_job_state_is_written_through_an_atomic_temporary_file(self):
+        observed_paths = []
+        original_write_text = Path.write_text
+
+        def observe_write(path, *args, **kwargs):
+            observed_paths.append(path.name)
+            return original_write_text(path, *args, **kwargs)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(ws, "PROJECTS_ROOT", root), patch.object(Path, "write_text", observe_write):
+                interactive_runtime._write_job({
+                    "job_id": "game_atomic_test",
+                    "status": "running",
+                    "stages": {},
+                })
+
+        self.assertTrue(any(".tmp." in name for name in observed_paths))
+        self.assertNotIn("game_atomic_test.json", observed_paths)
+
+    def test_story_only_graph_and_bible_contract(self):
+        brief = "赛博茶馆里调查一封会自己改写的信"
+        story = interactive_game_factory.build_story_graph_from_brief(brief)
+        bible = interactive_game_factory.build_drama_bible_from_brief(brief, story)
+
+        self.assertGreaterEqual(len(story["nodes"]), 8)
+        self.assertGreaterEqual(
+            sum(bool(node.get("ending")) for node in story["nodes"].values()),
+            3,
+        )
+        self.assertEqual({"courage", "trust", "clue"}, set(bible["variables"]))
+        self.assertEqual(story["title"], bible["title"])
+        declared_refs = {
+            *bible["characters"],
+            *bible["locations"],
+            *bible["props"],
+        }
+        required_refs = {
+            ref
+            for node in story["nodes"].values()
+            for ref in node["asset_requirements"]["continuity_refs"]
+        }
+        self.assertEqual(set(), required_refs - declared_refs)
+
     def test_create_plain_game_project_without_media_assets(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -24,17 +68,47 @@ class InteractiveGameFactoryTest(unittest.TestCase):
                 project_dir = root / "plain_game_test"
                 self.assertEqual(str(project_dir), result["project_dir"])
                 self.assertTrue((project_dir / "game_template.json").is_file())
+                self.assertTrue((project_dir / "drama_bible.json").is_file())
                 self.assertTrue((project_dir / "story_graph.json").is_file())
                 self.assertTrue((project_dir / "asset_manifest.json").is_file())
+                self.assertTrue((project_dir / "drama_playtest_report.json").is_file())
+                self.assertTrue((project_dir / "runtime_story_validation.json").is_file())
+                self.assertTrue((project_dir / "game_canvas.json").is_file())
+                self.assertTrue((project_dir / "game_canvas.html").is_file())
 
                 story = json.loads((project_dir / "story_graph.json").read_text(encoding="utf-8"))
                 assets = json.loads((project_dir / "asset_manifest.json").read_text(encoding="utf-8"))
+                drama_report = json.loads((project_dir / "drama_playtest_report.json").read_text(encoding="utf-8"))
+                runtime_report = json.loads((project_dir / "runtime_story_validation.json").read_text(encoding="utf-8"))
+                canvas = json.loads((project_dir / "game_canvas.json").read_text(encoding="utf-8"))
                 manifest = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+                canvas_columns = {column["id"]: column for column in canvas["columns"]}
 
                 self.assertEqual("vibefilming.interactive_story.v1", story["schema"])
                 self.assertEqual("skipped", assets["status"])
+                self.assertEqual("passed", drama_report["status"])
+                self.assertEqual("passed", runtime_report["status"])
+                self.assertEqual([], runtime_report["issues"])
+                self.assertEqual("done", manifest["phases"]["drama_playtest"]["status"])
+                self.assertEqual("done", manifest["phases"]["runtime_story_validation"]["status"])
+                self.assertEqual("done", manifest["phases"]["game_canvas"]["status"])
                 self.assertEqual("skipped", manifest["phases"]["game_assets"]["status"])
-                self.assertGreaterEqual(len(story["nodes"]), 6)
+                self.assertEqual("skipped", manifest["interactive_game"]["asset_generation"])
+                self.assertEqual("passed", result["test_status"])
+                self.assertEqual("branching_cinema_v1", result["template_id"])
+                self.assertEqual("剧本生成", canvas_columns["agent"]["title"])
+                self.assertEqual("done", canvas_columns["agent"]["status"])
+                self.assertEqual("剧本测试", canvas_columns["test"]["title"])
+                self.assertEqual("done", canvas_columns["test"]["status"])
+                self.assertGreaterEqual(len(story["nodes"]), 8)
+                self.assertEqual(len(story["nodes"]), len(assets["nodes"]))
+                self.assertEqual(
+                    [],
+                    interactive_runtime._validate_story_graph(
+                        story,
+                        interactive_runtime.BRANCHING_CINEMA_TEMPLATE,
+                    ),
+                )
 
                 for node in story["nodes"].values():
                     self.assertNotIn("video", node)
