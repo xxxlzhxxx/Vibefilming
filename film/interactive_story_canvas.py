@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import inspect
 import math
 import re
 import threading
@@ -21,7 +22,14 @@ from . import workspace as ws
 
 ASSET_MANIFEST_SCHEMA = "vibefilming.asset_manifest.v1"
 CANVAS_SCHEMA = "vibefilming.interactive_story_canvas.v1"
-ASSET_ACTIONS = {"common", "node_image", "node_video", "batch_images", "batch_videos"}
+ASSET_ACTIONS = {
+    "common",
+    "node_image",
+    "node_video",
+    "node_video_resubmit",
+    "batch_images",
+    "batch_videos",
+}
 _JOB_LOCK = threading.RLock()
 _MANIFEST_LOCK = threading.RLock()
 _RUNNING_JOBS: dict[tuple[str, str, str, str], str] = {}
@@ -57,6 +65,69 @@ def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _sync_project_asset_phase(project_dir: Path, assets: dict[str, Any]) -> None:
+    manifest_path = project_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    manifest = _read_json(manifest_path)
+    phases = manifest.get("phases") if isinstance(manifest.get("phases"), dict) else {}
+    previous = phases.get("game_assets") if isinstance(phases.get("game_assets"), dict) else {}
+    common = assets.get("common_assets") if isinstance(assets.get("common_assets"), dict) else {}
+    nodes = assets.get("nodes") if isinstance(assets.get("nodes"), dict) else {}
+    common_done = sum(
+        item.get("status") == "done" and _asset_file(project_dir, item.get("image")) is not None
+        for item in common.values()
+        if isinstance(item, dict)
+    )
+    posters_done = sum(
+        _asset_file(project_dir, item.get("poster")) is not None
+        and (item.get("image_job") or {}).get("status") != "failed"
+        for item in nodes.values()
+        if isinstance(item, dict)
+    )
+    videos_done = sum(
+        item.get("status") == "done"
+        and _asset_file(project_dir, item.get("video")) is not None
+        and (item.get("video_job") or {}).get("status") in {None, "", "done"}
+        for item in nodes.values()
+        if isinstance(item, dict)
+    )
+    running = any(
+        str(item.get("status") or "") in {"running", "image_running", "video_running"}
+        for item in [*common.values(), *nodes.values()]
+        if isinstance(item, dict)
+    )
+    previous_status = str(previous.get("status") or "pending")
+    if running:
+        status = "running"
+    elif nodes and videos_done == len(nodes):
+        status = "done"
+    elif previous_status in {"blocked", "failed"}:
+        status = previous_status
+    else:
+        status = "pending"
+    phases["game_assets"] = {
+        **previous,
+        "status": status,
+        "common_done": common_done,
+        "common_total": len(common),
+        "posters_done": posters_done,
+        "videos_done": videos_done,
+        "nodes_total": len(nodes),
+    }
+    manifest["phases"] = phases
+    _write_json_atomic(manifest_path, manifest)
+
+
+def _assert_asset_generation_allowed(project_dir: Path) -> None:
+    manifest = _read_json(project_dir / "manifest.json")
+    phases = manifest.get("phases") if isinstance(manifest.get("phases"), dict) else {}
+    phase = phases.get("game_assets") if isinstance(phases.get("game_assets"), dict) else {}
+    if phase.get("status") == "blocked":
+        reason = str(phase.get("reason") or "project contract did not pass")
+        raise RuntimeError(f"game_assets is blocked: {reason}")
+
+
 def _description(value: Any) -> str:
     if isinstance(value, str):
         return value.strip()
@@ -66,6 +137,31 @@ def _description(value: Any) -> str:
                 return str(value[key]).strip()
         return json.dumps(value, ensure_ascii=False)
     return str(value or "").strip()
+
+
+def _clean_media_placeholders(value: Any) -> str:
+    text = _description(value)
+    text = re.sub(
+        r"(?i)(?:[；;,，、/]\s*)?scene_(?:video|poster)"
+        r"(?:\s*(?:与|和|、|/)\s*scene_(?:video|poster))*\s*(?:占位|placeholder)?",
+        "",
+        text,
+    )
+    text = re.sub(r"(?i)\bscene_(?:video|poster)\b", "", text)
+    text = re.sub(r"\s*(?:与|和)\s*(?=$|[；;,，。])", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return re.sub(r"(?:[；;,，、/]\s*)+$", "", text).strip()
+
+
+def _migrate_media_prompt(previous: Any, generated: str) -> str:
+    existing = str(previous or "").strip()
+    if not existing:
+        return generated
+    if not re.search(r"(?i)\bscene_(?:video|poster)\b", existing):
+        return existing
+    cleaned = _clean_media_placeholders(existing)
+    no_text = "画面内不要出现字幕、标签、品牌标志、界面文字或其他可读文字。"
+    return cleaned if no_text in cleaned else f"{cleaned.rstrip('。')}。{no_text}"
 
 
 def _named_entries(value: Any) -> list[tuple[str, str]]:
@@ -174,19 +270,21 @@ def _common_asset_specs(
 
 def _node_prompts(node_id: str, node: dict[str, Any], bible: dict[str, Any]) -> tuple[str, str]:
     requirements = node.get("asset_requirements") if isinstance(node.get("asset_requirements"), dict) else {}
-    scene = _description(requirements.get("scene")) or node.get("subtitle") or node.get("title") or node_id
+    scene = _clean_media_placeholders(requirements.get("scene")) or node.get("subtitle") or node.get("title") or node_id
     style = _description(bible.get("visual_style"))
     dialogue = _description(node.get("dialogue"))
     image_prompt = (
         f"互动短剧场景关键帧。节点：{node.get('title') or node_id}。"
         f"剧情：{node.get('subtitle') or ''}。画面：{scene}。情绪：{node.get('mood') or ''}。"
-        f"保持公共角色、场景和道具设定一致。视觉风格：{style}"
+        f"保持公共角色、场景和道具设定一致。视觉风格：{style}。"
+        "画面内不要出现字幕、标签、品牌标志、界面文字或其他可读文字。"
     )
     video_prompt = (
         f"基于节点场景图生成一段完整互动短剧场景。节点：{node.get('title') or node_id}。"
         f"剧情：{node.get('subtitle') or ''}。动作与环境：{scene}。情绪：{node.get('mood') or ''}。"
         f"对白：{dialogue or '无对白，仅保留符合场景的环境音和动作声。'}"
         "保持人物身份、服装、道具、空间方向和光线连续，不改变公共设定。"
+        "画面内不要出现字幕、标签、品牌标志、界面文字或其他可读文字。"
     )
     return image_prompt, video_prompt
 
@@ -294,8 +392,8 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
             "status": status,
             "poster": poster,
             "video": video,
-            "image_prompt": str(previous.get("image_prompt") or image_prompt),
-            "video_prompt": str(previous.get("video_prompt") or video_prompt),
+            "image_prompt": _migrate_media_prompt(previous.get("image_prompt"), image_prompt),
+            "video_prompt": _migrate_media_prompt(previous.get("video_prompt"), video_prompt),
             "reference_assets": selected,
             "unresolved_references": unresolved,
             "image_job": image_job,
@@ -306,6 +404,7 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
     manifest["status"] = "done" if normalized_nodes and all(item.get("video") for item in normalized_nodes.values()) else "pending"
     manifest["story_title"] = story.get("title") or bible.get("title") or manifest.get("story_title") or "互动短剧"
     _write_json_atomic(path, manifest)
+    _sync_project_asset_phase(project_dir, manifest)
     return manifest
 
 
@@ -339,6 +438,28 @@ def _project_media_url(project_id: str, project_dir: Path, value: Any) -> str:
             return ""
     rel = path.as_posix().lstrip("/")
     return f"/project/{quote(project_id, safe='')}/{quote(rel, safe='/')}"
+
+
+def _active_asset_jobs(project_dir: Path, project_id: str) -> list[dict[str, Any]]:
+    jobs_dir = project_dir / "logs" / "interactive_asset_jobs"
+    if not jobs_dir.is_dir():
+        return []
+    with _JOB_LOCK:
+        try:
+            if ws.project_path(project_id).resolve() == project_dir.resolve():
+                _reconcile_asset_jobs(project_id)
+        except (FileNotFoundError, ValueError):
+            pass
+        live_ids = set(_RUNNING_JOBS.values())
+        active = []
+        for path in jobs_dir.glob("*.json"):
+            try:
+                job = _read_json(path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if job.get("status") in {"queued", "running"} and job.get("job_id") in live_ids:
+                active.append(job)
+    return sorted(active, key=lambda item: float(item.get("created_at") or 0))
 
 
 def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> dict[str, Any]:
@@ -414,6 +535,7 @@ def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> di
         "common_assets": common_assets,
         "nodes": projected_nodes,
         "edges": edges,
+        "active_jobs": _active_asset_jobs(project_dir, project_id),
         "readiness": {
             "public_ready": public_ready,
             "common_total": len(common_assets),
@@ -510,6 +632,7 @@ def _set_common_state(
                 })
             assets["status"] = "pending"
         _write_json_atomic(project_dir / "asset_manifest.json", assets)
+        _sync_project_asset_phase(project_dir, assets)
         return assets
 
 
@@ -526,6 +649,7 @@ def _set_node_state(
         item.update(changes)
         assets["status"] = "done" if all(node.get("video") for node in assets["nodes"].values()) else "pending"
         _write_json_atomic(project_dir / "asset_manifest.json", assets)
+        _sync_project_asset_phase(project_dir, assets)
         return assets
 
 
@@ -623,6 +747,7 @@ def _generate_node_video(
     node_id: str,
     video_submitter: Any,
     video_waiter: Any,
+    progress_callback: Any | None = None,
 ) -> str:
     story = _read_json(project_dir / "story_graph.json")
     assets = ensure_asset_manifest(project_dir)
@@ -638,36 +763,99 @@ def _generate_node_video(
         poster_path = project_dir / poster_path
     if not poster_path.is_file():
         raise ValueError(f"节点 {node_id} 的场景图文件不存在，请重新生成场景图")
-    public_refs = _selected_common_paths(project_dir, assets, node_asset)
-    references = [str(poster_path.resolve()), *public_refs][:9]
+    _selected_common_paths(project_dir, assets, node_asset)
+    references = [str(poster_path.resolve())]
     duration = max(4, min(15, _safe_duration(node.get("duration"))))
     output = project_dir / "shots" / "interactive" / f"{_safe_name(node_id)}.mp4"
+    previous_video_job = (
+        dict(node_asset.get("video_job"))
+        if isinstance(node_asset.get("video_job"), dict)
+        else {}
+    )
+    previous_status = str(previous_video_job.get("status") or "")
+    task_id = str(previous_video_job.get("task_id") or "")
+    if previous_status == "submission_unknown":
+        raise RuntimeError(
+            "上次视频提交结果未知，为避免重复计费已阻止自动重投；请先在方舟任务列表核对。"
+        )
+    if previous_status == "blocked" and not task_id:
+        raise RuntimeError(
+            "现有视频任务无法可靠查询，为避免重复计费已阻止自动重投；请检查模型权限或任务状态。"
+        )
+    resumable = bool(task_id and previous_status in {"interrupted", "blocked"})
+    submission_attempt_id = str(previous_video_job.get("submission_attempt_id") or uuid.uuid4().hex)
     _set_node_state(
         project_dir,
         node_id,
         status="video_running",
         error="",
-        video_job={"status": "submitting", "started_at": time.time()},
+        video_job={
+            "status": "running" if resumable else "submitting",
+            "task_id": task_id if resumable else "",
+            "submission_attempt_id": submission_attempt_id,
+            "started_at": time.time(),
+            "resumed": resumable,
+        },
     )
     try:
-        submitted = video_submitter(
-            node_asset["video_prompt"],
-            reference_images=references,
-            duration=duration,
-            generate_audio=True,
-            resolution="720p",
-            ratio="16:9",
-        )
-        task_id = str(submitted.get("task_id") or "")
-        if not task_id:
-            raise RuntimeError("video generator did not return task_id")
-        _set_node_state(
-            project_dir,
-            node_id,
-            status="video_running",
-            video_job={"status": "running", "task_id": task_id, "started_at": time.time()},
-        )
-        result = video_waiter(task_id, output, timeout=900, poll_interval=5)
+        if not resumable:
+            if progress_callback:
+                progress_callback(0.12, "正在提交视频生成任务")
+            submitted = video_submitter(
+                node_asset["video_prompt"],
+                reference_images=references,
+                duration=duration,
+                generate_audio=True,
+                resolution="720p",
+                ratio="16:9",
+            )
+            task_id = str(submitted.get("task_id") or "")
+            if not task_id:
+                raise film_sdk.VideoTaskSubmissionUnknown(
+                    "video generator returned without task_id; automatic resubmission is unsafe"
+                )
+            _set_node_state(
+                project_dir,
+                node_id,
+                status="video_running",
+                video_job={
+                    "status": "running",
+                    "task_id": task_id,
+                    "submission_attempt_id": submission_attempt_id,
+                    "started_at": time.time(),
+                },
+            )
+        elif progress_callback:
+            progress_callback(0.2, "继续等待已提交的视频任务")
+
+        def report_wait(wait_state: dict[str, Any]) -> None:
+            if not progress_callback:
+                return
+            elapsed = float(wait_state.get("elapsed") or 0)
+            timeout = max(1.0, float(wait_state.get("timeout") or 900))
+            fraction = min(0.9, 0.25 + 0.6 * elapsed / timeout)
+            wait_status = str(wait_state.get("status") or "running")
+            message = "视频生成中"
+            if wait_status == "poll_error":
+                message = "视频仍在云端生成，正在重试状态查询"
+            elif wait_status == "succeeded":
+                message = "视频生成完成，正在下载"
+                fraction = 0.94
+            progress_callback(fraction, message)
+
+        waiter_kwargs = {"timeout": 900, "poll_interval": 5}
+        try:
+            waiter_parameters = inspect.signature(video_waiter).parameters.values()
+            supports_progress = any(
+                parameter.name == "progress_callback"
+                or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in waiter_parameters
+            )
+        except (TypeError, ValueError):
+            supports_progress = video_waiter is film_sdk.wait_video_task
+        if supports_progress:
+            waiter_kwargs["progress_callback"] = report_wait
+        result = video_waiter(task_id, output, **waiter_kwargs)
         generated = Path(str(result.get("path") or output))
         if not generated.is_file():
             raise RuntimeError(f"video generator did not write output: {generated}")
@@ -683,12 +871,48 @@ def _generate_node_video(
         return rel
     except Exception as exc:
         current = ensure_asset_manifest(project_dir)["nodes"][node_id].get("video_job") or {}
+        message = str(exc)
+        has_task_id = bool(current.get("task_id"))
+        terminal = isinstance(exc, film_sdk.VideoTaskTerminalError)
+        query_blocked = isinstance(exc, film_sdk.VideoTaskQueryError) and not exc.retryable
+        submission_unknown = bool(
+            not has_task_id
+            and current.get("submission_attempt_id")
+            and isinstance(
+                exc,
+                (film_sdk.VideoTaskSubmissionUnknown, TimeoutError, OSError, ConnectionError),
+            )
+        )
+        interrupted = bool(has_task_id and not terminal and not query_blocked)
+        state = (
+            "submission_unknown"
+            if submission_unknown
+            else "blocked"
+            if query_blocked
+            else "interrupted"
+            if interrupted
+            else "failed"
+        )
+        error = (
+            "视频提交结果未知，已阻止自动重投：" + message
+            if submission_unknown
+            else "视频任务查询被阻断，已阻止自动重投：" + message
+            if query_blocked
+            else "视频任务已保留，重试可继续轮询：" + message
+            if interrupted
+            else message
+        )
         _set_node_state(
             project_dir,
             node_id,
-            status="failed",
-            error=str(exc),
-            video_job={**current, "status": "failed", "finished_at": time.time(), "error": str(exc)},
+            status="image_ready" if state in {"submission_unknown", "blocked", "interrupted"} else "failed",
+            error=error,
+            video_job={
+                **current,
+                "status": state,
+                "finished_at": time.time(),
+                "error": message,
+            },
         )
         raise
 
@@ -701,10 +925,12 @@ def run_asset_action(
     image_generator: Any | None = None,
     video_submitter: Any | None = None,
     video_waiter: Any | None = None,
+    progress_callback: Any | None = None,
 ) -> dict[str, Any]:
     project_dir = Path(project_dir).resolve()
     if action not in ASSET_ACTIONS:
         raise ValueError(f"unknown asset action: {action}")
+    _assert_asset_generation_allowed(project_dir)
     image_generator = image_generator or film_sdk.gen_image
     video_submitter = video_submitter or film_sdk.submit_video_task
     video_waiter = video_waiter or film_sdk.wait_video_task
@@ -712,54 +938,148 @@ def run_asset_action(
     completed: list[str] = []
     failed: dict[str, str] = {}
     skipped: dict[str, str] = {}
+    last_item = ""
+
+    def emit(
+        current_item: str,
+        completed_items: int,
+        total_items: int,
+        message: str,
+        item_fraction: float = 0.0,
+        final: bool = False,
+    ) -> None:
+        nonlocal last_item
+        if current_item:
+            last_item = current_item
+        if not progress_callback:
+            return
+        total = max(1, total_items)
+        progress = 100 if final else round(5 + 90 * (completed_items + item_fraction) / total)
+        progress_callback({
+            "progress": max(1, min(100, progress)),
+            "message": message,
+            "current_item": current_item,
+            "completed_items": completed_items,
+            "total_items": total_items,
+        })
 
     if action == "common":
         targets = [common_asset_id] if common_asset_id else list((assets.get("common_assets") or {}).keys())
-        for asset_id in targets:
+        targets = [asset_id for asset_id in targets if asset_id]
+        for index, asset_id in enumerate(targets):
             if not asset_id:
                 continue
+            existing = (assets.get("common_assets") or {}).get(asset_id) or {}
+            if (
+                not common_asset_id
+                and existing.get("status") == "done"
+                and _asset_file(project_dir, existing.get("image")) is not None
+            ):
+                skipped[asset_id] = "common asset already exists"
+                emit(asset_id, index + 1, len(targets), "公共设定素材已存在，已跳过")
+                continue
+            emit(asset_id, index, len(targets), "正在生成公共设定素材")
             try:
                 _generate_common_asset(project_dir, asset_id, image_generator)
                 completed.append(asset_id)
             except Exception as exc:
                 failed[asset_id] = str(exc)
+            emit(asset_id, index + 1, len(targets), "公共设定素材处理完成")
     elif action == "node_image":
         if not node_id:
             raise ValueError("node_image requires node_id")
+        emit(node_id, 0, 1, "正在生成节点场景图")
         _generate_node_image(project_dir, node_id, image_generator)
         completed.append(node_id)
-    elif action == "node_video":
+        emit(node_id, 1, 1, "节点场景图生成完成")
+    elif action in {"node_video", "node_video_resubmit"}:
         if not node_id:
-            raise ValueError("node_video requires node_id")
-        _generate_node_video(project_dir, node_id, video_submitter, video_waiter)
+            raise ValueError(f"{action} requires node_id")
+        if action == "node_video_resubmit":
+            current = ensure_asset_manifest(project_dir)["nodes"][node_id]
+            stage = current.get("video_job") if isinstance(current.get("video_job"), dict) else {}
+            if stage.get("status") != "submission_unknown":
+                raise ValueError("node_video_resubmit requires submission_unknown state")
+            _set_node_state(
+                project_dir,
+                node_id,
+                status="image_ready",
+                error="",
+                video_job={},
+            )
+        emit(node_id, 0, 1, "正在准备节点视频")
+        _generate_node_video(
+            project_dir,
+            node_id,
+            video_submitter,
+            video_waiter,
+            progress_callback=lambda fraction, message: emit(
+                node_id,
+                0,
+                1,
+                message,
+                item_fraction=fraction,
+            ),
+        )
         completed.append(node_id)
+        emit(node_id, 1, 1, "节点视频生成完成")
     elif action == "batch_images":
-        for current_id, item in (assets.get("nodes") or {}).items():
+        targets = list((assets.get("nodes") or {}).items())
+        for index, (current_id, item) in enumerate(targets):
+            emit(current_id, index, len(targets), "正在处理节点场景图")
             if item.get("poster"):
                 skipped[current_id] = "poster already exists"
+                emit(current_id, index + 1, len(targets), "节点已有场景图，已跳过")
                 continue
             missing = _missing_common_asset_ids(project_dir, assets, item)
             if missing:
                 skipped[current_id] = "请先生成公共设定素材：" + "、".join(missing)
+                emit(current_id, index + 1, len(targets), "节点缺少公共设定，已跳过")
                 continue
             try:
                 _generate_node_image(project_dir, current_id, image_generator)
                 completed.append(current_id)
             except Exception as exc:
                 failed[current_id] = str(exc)
+            emit(current_id, index + 1, len(targets), "节点场景图处理完成")
     elif action == "batch_videos":
-        for current_id, item in (assets.get("nodes") or {}).items():
+        targets = list((assets.get("nodes") or {}).items())
+        for index, (current_id, item) in enumerate(targets):
+            emit(current_id, index, len(targets), "正在处理节点视频")
             if item.get("video"):
                 skipped[current_id] = "video already exists"
+                emit(current_id, index + 1, len(targets), "节点已有视频，已跳过")
                 continue
             if not item.get("poster"):
                 skipped[current_id] = "poster is required"
+                emit(current_id, index + 1, len(targets), "节点缺少场景图，已跳过")
                 continue
             try:
-                _generate_node_video(project_dir, current_id, video_submitter, video_waiter)
+                _generate_node_video(
+                    project_dir,
+                    current_id,
+                    video_submitter,
+                    video_waiter,
+                    progress_callback=lambda fraction, message, item_id=current_id, done=index: emit(
+                        item_id,
+                        done,
+                        len(targets),
+                        message,
+                        item_fraction=fraction,
+                    ),
+                )
                 completed.append(current_id)
             except Exception as exc:
                 failed[current_id] = str(exc)
+            emit(current_id, index + 1, len(targets), "节点视频处理完成")
+    current_item = last_item or node_id or common_asset_id or ""
+    emit(
+        str(current_item),
+        len(completed) + len(failed) + len(skipped),
+        len(completed) + len(failed) + len(skipped),
+        "素材任务完成，部分项目失败" if failed else "素材任务完成",
+        final=True,
+    )
     return {
         "action": action,
         "node_id": node_id or "",
@@ -839,7 +1159,7 @@ def _fail_asset_state_for_job(project_id: str, job: dict[str, Any], message: str
             targets = [common_asset_id] if common_asset_id else list(common)
             for asset_id in targets:
                 item = common.get(asset_id)
-                if isinstance(item, dict) and (common_asset_id or item.get("status") == "running"):
+                if isinstance(item, dict) and item.get("status") == "running":
                     item.update({"status": "failed", "error": message})
         else:
             nodes = assets.get("nodes") or {}
@@ -852,13 +1172,39 @@ def _fail_asset_state_for_job(project_id: str, job: dict[str, Any], message: str
                 if not isinstance(item, dict):
                     continue
                 stage = item.get(field) if isinstance(item.get(field), dict) else {}
-                if node_id or item.get("status") == running_status or stage.get("status") in {"queued", "running", "submitting"}:
+                if item.get("status") == running_status or stage.get("status") in {"queued", "running", "submitting"}:
+                    video_can_resume = bool(not is_image and stage.get("task_id") and item.get("poster"))
+                    submission_unknown = bool(
+                        not is_image
+                        and not stage.get("task_id")
+                        and stage.get("status") == "submitting"
+                        and stage.get("submission_attempt_id")
+                        and item.get("poster")
+                    )
                     item.update({
-                        "status": "failed",
-                        "error": message,
-                        field: {**stage, "status": "failed", "error": message, "finished_at": time.time()},
+                        "status": "image_ready" if video_can_resume or submission_unknown else "failed",
+                        "error": (
+                            message + " 已提交的视频任务会在重试时继续轮询。"
+                            if video_can_resume
+                            else message + " 视频提交结果未知，已阻止自动重投。"
+                            if submission_unknown
+                            else message
+                        ),
+                        field: {
+                            **stage,
+                            "status": (
+                                "interrupted"
+                                if video_can_resume
+                                else "submission_unknown"
+                                if submission_unknown
+                                else "failed"
+                            ),
+                            "error": message,
+                            "finished_at": time.time(),
+                        },
                     })
         _write_json_atomic(project_dir / "asset_manifest.json", assets)
+        _sync_project_asset_phase(project_dir, assets)
 
 
 def _reconcile_asset_jobs(project_id: str) -> None:
@@ -895,7 +1241,8 @@ def start_asset_job(
     project_dir = ws.project_dir(project_id)
     if not project_dir.is_dir():
         raise FileNotFoundError(f"project not found: {project_id}")
-    if action in {"node_image", "node_video"} and not node_id:
+    _assert_asset_generation_allowed(project_dir)
+    if action in {"node_image", "node_video", "node_video_resubmit"} and not node_id:
         raise ValueError(f"{action} requires node_id")
     assets = ensure_asset_manifest(project_dir)
     if node_id and node_id not in (assets.get("nodes") or {}):
@@ -927,6 +1274,10 @@ def start_asset_job(
             "common_asset_id": common_asset_id or "",
             "status": "queued",
             "progress": 0,
+            "message": "素材任务已排队",
+            "current_item": "",
+            "completed_items": 0,
+            "total_items": 0,
             "created_at": time.time(),
             "result": None,
             "error": "",
@@ -935,18 +1286,50 @@ def start_asset_job(
         _write_job(job)
 
     def worker() -> None:
+        def persist_progress(event: dict[str, Any]) -> None:
+            with _JOB_LOCK:
+                if job.get("status") not in {"queued", "running"}:
+                    return
+                job.update({
+                    "progress": int(event.get("progress") or job.get("progress") or 0),
+                    "message": str(event.get("message") or job.get("message") or ""),
+                    "current_item": str(event.get("current_item") or ""),
+                    "completed_items": int(event.get("completed_items") or 0),
+                    "total_items": int(event.get("total_items") or 0),
+                })
+                _write_job(job)
+
         try:
-            job.update({"status": "running", "progress": 5, "started_at": time.time()})
-            _write_job(job)
-            result = run_asset_action(project_dir, action, node_id=node_id, common_asset_id=common_asset_id)
+            with _JOB_LOCK:
+                job.update({
+                    "status": "running",
+                    "progress": 5,
+                    "message": "素材任务开始执行",
+                    "started_at": time.time(),
+                })
+                _write_job(job)
+            result = run_asset_action(
+                project_dir,
+                action,
+                node_id=node_id,
+                common_asset_id=common_asset_id,
+                progress_callback=persist_progress,
+            )
             job.update({
                 "status": "partial" if result.get("failed") else "succeeded",
                 "progress": 100,
+                "message": "素材任务完成，部分项目失败" if result.get("failed") else "素材任务完成",
                 "result": result,
                 "finished_at": time.time(),
             })
         except Exception as exc:
-            job.update({"status": "failed", "progress": 100, "error": str(exc), "finished_at": time.time()})
+            job.update({
+                "status": "failed",
+                "progress": 100,
+                "message": "素材任务失败",
+                "error": str(exc),
+                "finished_at": time.time(),
+            })
         finally:
             with _JOB_LOCK:
                 _write_job(job)
@@ -1351,6 +1734,7 @@ def render_story_canvas(project_id: str) -> str:
     .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #9aa1a8; }
     .status.done::before, .status.image_ready::before { background: var(--green); }
     .status.running::before, .status.image_running::before, .status.video_running::before { background: var(--cyan); }
+    .status.interrupted::before { background: var(--yellow); }
     .status.failed::before { background: var(--red); }
     .edge { fill: none; stroke: var(--cyan); stroke-width: 1.6; }
     .edge-label { fill: #4f6970; font-size: 10px; paint-order: stroke; stroke: #f7f8f9; stroke-width: 5px; stroke-linejoin: round; }
@@ -1435,6 +1819,7 @@ def render_story_canvas(project_id: str) -> str:
     let selectedId = "";
     let view = {x: 34, y: 34, scale: 1};
     let drag = null;
+    const pollingJobs = new Set();
     const $ = id => document.getElementById(id);
 
     function esc(value) {
@@ -1542,14 +1927,24 @@ def render_story_canvas(project_id: str) -> str:
       const choices = node.choices.map(choice => `<div class="choice-row"><strong>${esc(choice.text)}</strong><small>→ ${esc(choice.next)} ${choice.condition && Object.keys(choice.condition).length ? `· 条件 ${esc(JSON.stringify(choice.condition))}` : ""}</small></div>`).join("");
       const missingRefs = node.asset.missing_reference_assets || [];
       const referenceError = missingRefs.length ? `请先生成公共设定素材：${missingRefs.join("、")}` : "";
+      const videoJobStatus = node.asset.video_job?.status || "";
+      const videoAction = videoJobStatus === "submission_unknown" ? "node_video_resubmit" : "node_video";
+      const videoLabel = videoJobStatus === "submission_unknown"
+        ? "核对后重新提交"
+        : ["interrupted", "blocked"].includes(videoJobStatus)
+        ? "继续查询视频"
+        : node.asset.video ? "重新生成视频" : "生成视频";
       $("drawer-body").innerHTML = `
         ${media(node.asset, "drawer-media")}
         <section class="drawer-section"><h3>场景内容</h3><p>${esc(node.subtitle)}${node.dialogue ? `\n\n${esc(node.dialogue)}` : ""}</p></section>
         <section class="drawer-section"><h3>${node.ending ? "结局" : "选择分支"}</h3>${choices || `<p>${esc(typeof node.ending === "string" ? node.ending : JSON.stringify(node.ending || {}))}</p>`}</section>
         <section class="drawer-section"><h3>场景图 Prompt</h3><textarea class="prompt" readonly>${esc(node.asset.image_prompt)}</textarea></section>
-        <section class="drawer-section"><h3>视频 Prompt</h3><textarea class="prompt" readonly>${esc(node.asset.video_prompt)}</textarea><div class="drawer-actions"><button class="command" id="node-image" ${missingRefs.length ? "disabled" : ""}>${node.asset.poster ? "重新生成场景图" : "生成场景图"}</button><button class="command primary" id="node-video" ${node.asset.poster ? "" : "disabled"}>${node.asset.video ? "重新生成视频" : "生成视频"}</button></div>${referenceError ? `<div class="error">${esc(referenceError)}</div>` : ""}${node.asset.error ? `<div class="error">${esc(node.asset.error)}</div>` : ""}</section>`;
+        <section class="drawer-section"><h3>视频 Prompt</h3><textarea class="prompt" readonly>${esc(node.asset.video_prompt)}</textarea><div class="drawer-actions"><button class="command" id="node-image" ${missingRefs.length ? "disabled" : ""}>${node.asset.poster ? "重新生成场景图" : "生成场景图"}</button><button class="command primary" id="node-video" ${node.asset.poster ? "" : "disabled"}>${videoLabel}</button></div>${referenceError ? `<div class="error">${esc(referenceError)}</div>` : ""}${node.asset.error ? `<div class="error">${esc(node.asset.error)}</div>` : ""}</section>`;
       $("node-image").onclick = () => runAction("node_image", node.id);
-      $("node-video").onclick = () => runAction("node_video", node.id);
+      $("node-video").onclick = () => {
+        if (videoAction === "node_video_resubmit" && !window.confirm("请先在方舟任务列表核对上次提交。确认重新提交可能产生新的计费任务，是否继续？")) return;
+        runAction(videoAction, node.id);
+      };
       $("drawer").classList.add("open"); $("drawer").setAttribute("aria-hidden", "false");
     }
     function closeDrawer() { $("drawer").classList.remove("open"); $("drawer").setAttribute("aria-hidden", "true"); }
@@ -1565,16 +1960,25 @@ def render_story_canvas(project_id: str) -> str:
       pollJob(job.job_id);
     }
     async function pollJob(jobId) {
+      if (pollingJobs.has(jobId)) return;
+      pollingJobs.add(jobId);
+      try {
       while (true) {
         const response = await fetch(`${jobsUrl}/${jobId}?ts=${Date.now()}`, {cache:"no-store"});
         const job = await response.json();
         const failed = Object.entries(job.result?.failed || {}).map(([id, reason]) => `${id}: ${reason}`);
         const skipped = Object.entries(job.result?.skipped || {}).map(([id, reason]) => `${id}: ${reason}`);
         const detail = [...failed, ...skipped].slice(0, 3).join("；");
-        showJob(`${job.action} · ${job.status} · ${job.progress || 0}%${job.error ? ` · ${job.error}` : ""}${detail ? ` · ${detail}` : ""}`);
+        const current = job.current_item ? ` · ${job.current_item}` : "";
+        const count = job.total_items ? ` · ${job.completed_items || 0}/${job.total_items}` : "";
+        const message = job.message ? ` · ${job.message}` : "";
+        showJob(`${job.action} · ${job.status} · ${job.progress || 0}%${count}${current}${message}${job.error ? ` · ${job.error}` : ""}${detail ? ` · ${detail}` : ""}`);
         await refreshData();
         if (["succeeded","partial","failed"].includes(job.status)) break;
         await new Promise(resolve => setTimeout(resolve, 1800));
+      }
+      } finally {
+        pollingJobs.delete(jobId);
       }
       setTimeout(() => $("job-banner").classList.remove("visible"), 5000);
     }
@@ -1594,6 +1998,7 @@ def render_story_canvas(project_id: str) -> str:
     $("viewport").addEventListener("wheel", event => { event.preventDefault(); const rect = $("viewport").getBoundingClientRect(); if (event.ctrlKey || event.metaKey) setScale(view.scale * (event.deltaY > 0 ? .9 : 1.1), event.clientX - rect.left, event.clientY - rect.top); else { view.x -= event.deltaX; view.y -= event.deltaY; applyView(); } }, {passive:false});
     window.addEventListener("resize", fit);
     renderAll(); requestAnimationFrame(fit);
+    (data.active_jobs || []).forEach(job => pollJob(job.job_id));
   </script>
 </body>
 </html>"""

@@ -1,8 +1,10 @@
 import json
 import http.client
+import io
 import os
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -124,6 +126,43 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         )
         common_kinds = {item["kind"] for item in payload["common_assets"]}
         self.assertEqual({"character", "location", "prop", "style"}, common_kinds)
+
+    def test_canvas_payload_exposes_live_asset_jobs_after_refresh(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            jobs_dir = project_dir / "logs" / "interactive_asset_jobs"
+            jobs_dir.mkdir(parents=True)
+            job = {
+                "schema": "vibefilming.interactive_asset_job.v1",
+                "job_id": "live-refresh-job",
+                "project_id": "canvas_project",
+                "action": "common",
+                "node_id": "",
+                "common_asset_id": "character:detective",
+                "status": "running",
+                "progress": 45,
+                "message": "正在生成公共设定素材",
+                "current_item": "character:detective",
+                "completed_items": 0,
+                "total_items": 1,
+            }
+            (jobs_dir / "live-refresh-job.json").write_text(json.dumps(job), encoding="utf-8")
+            canvas._RUNNING_JOBS.clear()
+            canvas._RUNNING_JOBS[("canvas_project", "common", "", "character:detective")] = "live-refresh-job"
+            try:
+                with patch.object(ws, "PROJECTS_ROOT", root):
+                    payload = canvas.build_canvas_payload(project_dir, project_id="canvas_project")
+                    html = canvas.render_story_canvas("canvas_project")
+            finally:
+                canvas._RUNNING_JOBS.clear()
+
+        self.assertEqual(["live-refresh-job"], [item["job_id"] for item in payload["active_jobs"]])
+        self.assertIn("data.active_jobs", html)
+        self.assertIn("pollingJobs", html)
 
     def test_canvas_normalizes_codex_bible_aliases_and_recurring_props(self):
         from film import interactive_story_canvas as canvas
@@ -248,7 +287,424 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
             self.assertEqual("done", assets["nodes"]["right_path"]["status"])
             self.assertGreaterEqual(len(image_calls[-1]["refs"]), 2)
             self.assertEqual("video-task-1", assets["nodes"]["right_path"]["video_job"]["task_id"])
-            self.assertGreaterEqual(len(video_calls[0]["reference_images"]), 2)
+            self.assertEqual(
+                [str((project_dir / assets["nodes"]["right_path"]["poster"]).resolve())],
+                video_calls[0]["reference_images"],
+            )
+
+    def test_node_prompts_remove_runtime_media_placeholders(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            story_path = project_dir / "story_graph.json"
+            story = json.loads(story_path.read_text(encoding="utf-8"))
+            story["nodes"]["opening"]["asset_requirements"]["scene"] = (
+                "空荡末班车厢；scene_video 与 scene_poster 占位"
+            )
+            story_path.write_text(json.dumps(story, ensure_ascii=False), encoding="utf-8")
+
+            assets = canvas.ensure_asset_manifest(project_dir)
+
+        image_prompt = assets["nodes"]["opening"]["image_prompt"]
+        video_prompt = assets["nodes"]["opening"]["video_prompt"]
+        self.assertNotIn("scene_video", image_prompt)
+        self.assertNotIn("scene_poster", image_prompt)
+        self.assertNotIn("占位", image_prompt)
+        self.assertNotIn("scene_video", video_prompt)
+        self.assertNotIn("scene_poster", video_prompt)
+        self.assertIn("不要出现字幕", image_prompt)
+        self.assertIn("不要出现字幕", video_prompt)
+
+    def test_asset_action_reports_item_level_progress(self):
+        from film import interactive_story_canvas as canvas
+
+        events = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            result = canvas.run_asset_action(
+                project_dir,
+                "common",
+                image_generator=fake_image,
+                progress_callback=events.append,
+            )
+
+        self.assertEqual("succeeded", result["status"])
+        self.assertGreaterEqual(len(events), 5)
+        self.assertEqual(sorted(event["progress"] for event in events), [event["progress"] for event in events])
+        self.assertEqual(4, events[-1]["completed_items"])
+        self.assertEqual(4, events[-1]["total_items"])
+        self.assertIn(events[-1]["current_item"], result["completed"])
+        self.assertTrue(events[-1]["message"])
+
+    def test_interrupted_video_reuses_persisted_seedance_task(self):
+        from film import interactive_story_canvas as canvas
+
+        submit_calls = []
+        waited = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def fake_submit(prompt, **kwargs):
+            submit_calls.append({"prompt": prompt, **kwargs})
+            return {"task_id": "duplicate-paid-task"}
+
+        def fake_wait(task_id, save_path, **kwargs):
+            waited.append(task_id)
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.run_asset_action(project_dir, "node_image", node_id="right_path", image_generator=fake_image)
+            assets_path = project_dir / "asset_manifest.json"
+            assets = json.loads(assets_path.read_text(encoding="utf-8"))
+            assets["nodes"]["right_path"].update({
+                "status": "image_ready",
+                "video_job": {"status": "interrupted", "task_id": "resume-task-1"},
+            })
+            assets_path.write_text(json.dumps(assets, ensure_ascii=False), encoding="utf-8")
+
+            result = canvas.run_asset_action(
+                project_dir,
+                "node_video",
+                node_id="right_path",
+                video_submitter=fake_submit,
+                video_waiter=fake_wait,
+            )
+
+        self.assertEqual([], submit_calls)
+        self.assertEqual(["resume-task-1"], waited)
+        self.assertEqual(["right_path"], result["completed"])
+
+    def test_unknown_video_submission_never_automatically_resubmits(self):
+        from film import interactive_story_canvas as canvas
+
+        submit_calls = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def response_lost_submit(prompt, **kwargs):
+            submit_calls.append("lost")
+            raise TimeoutError("submit response lost after cloud acceptance")
+
+        def must_not_submit(prompt, **kwargs):
+            submit_calls.append("duplicate")
+            return {"task_id": "duplicate-paid-task"}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.run_asset_action(project_dir, "node_image", node_id="right_path", image_generator=fake_image)
+            with self.assertRaises(TimeoutError):
+                canvas.run_asset_action(
+                    project_dir,
+                    "node_video",
+                    node_id="right_path",
+                    video_submitter=response_lost_submit,
+                )
+            after_loss = canvas.ensure_asset_manifest(project_dir)["nodes"]["right_path"]
+            with self.assertRaisesRegex(RuntimeError, "提交结果未知"):
+                canvas.run_asset_action(
+                    project_dir,
+                    "node_video",
+                    node_id="right_path",
+                    video_submitter=must_not_submit,
+                )
+
+        self.assertEqual(["lost"], submit_calls)
+        self.assertEqual("submission_unknown", after_loss["video_job"]["status"])
+        self.assertTrue(after_loss["video_job"]["submission_attempt_id"])
+
+    def test_video_submit_response_without_task_id_is_submission_unknown(self):
+        from film import film_sdk
+        from film import interactive_story_canvas as canvas
+
+        submit_calls = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def no_id_submit(prompt, **kwargs):
+            submit_calls.append("no-id")
+            return {"raw": {"accepted": True}}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.run_asset_action(project_dir, "node_image", node_id="right_path", image_generator=fake_image)
+            with self.assertRaises(film_sdk.VideoTaskSubmissionUnknown):
+                canvas.run_asset_action(
+                    project_dir,
+                    "node_video",
+                    node_id="right_path",
+                    video_submitter=no_id_submit,
+                )
+            unknown = canvas.ensure_asset_manifest(project_dir)["nodes"]["right_path"]
+            with self.assertRaisesRegex(RuntimeError, "提交结果未知"):
+                canvas.run_asset_action(
+                    project_dir,
+                    "node_video",
+                    node_id="right_path",
+                    video_submitter=no_id_submit,
+                )
+
+        self.assertEqual(["no-id"], submit_calls)
+        self.assertEqual("submission_unknown", unknown["video_job"]["status"])
+
+    def test_video_submit_http_5xx_is_submission_unknown(self):
+        from film import film_sdk
+
+        response = urllib.error.HTTPError(
+            "https://ark.invalid/contents/generations/tasks",
+            500,
+            "gateway failure",
+            None,
+            io.BytesIO(b'{"error":{"code":"InternalError"}}'),
+        )
+        with patch.object(film_sdk, "get_ark_key", return_value="configured"), patch.object(
+            film_sdk.urllib.request,
+            "urlopen",
+            side_effect=response,
+        ):
+            with self.assertRaises(film_sdk.VideoTaskSubmissionUnknown):
+                film_sdk.submit_video_task("test scene")
+
+    def test_explicit_video_resubmit_recovers_submission_unknown(self):
+        from film import interactive_story_canvas as canvas
+
+        submit_calls = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def response_lost_submit(prompt, **kwargs):
+            submit_calls.append("lost")
+            raise TimeoutError("response lost")
+
+        def confirmed_submit(prompt, **kwargs):
+            submit_calls.append("confirmed")
+            return {"task_id": "confirmed-new-task"}
+
+        def fake_wait(task_id, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.run_asset_action(project_dir, "node_image", node_id="right_path", image_generator=fake_image)
+            with self.assertRaises(TimeoutError):
+                canvas.run_asset_action(
+                    project_dir,
+                    "node_video",
+                    node_id="right_path",
+                    video_submitter=response_lost_submit,
+                )
+            result = canvas.run_asset_action(
+                project_dir,
+                "node_video_resubmit",
+                node_id="right_path",
+                video_submitter=confirmed_submit,
+                video_waiter=fake_wait,
+            )
+
+        self.assertEqual(["lost", "confirmed"], submit_calls)
+        self.assertEqual(["right_path"], result["completed"])
+
+    def test_legacy_video_waiter_signature_keeps_submitted_task_safe(self):
+        from film import interactive_story_canvas as canvas
+
+        submit_calls = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def fake_submit(prompt, **kwargs):
+            submit_calls.append("submitted")
+            return {"task_id": "legacy-waiter-task"}
+
+        def legacy_waiter(task_id, save_path, timeout, poll_interval):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.run_asset_action(project_dir, "node_image", node_id="right_path", image_generator=fake_image)
+            result = canvas.run_asset_action(
+                project_dir,
+                "node_video",
+                node_id="right_path",
+                video_submitter=fake_submit,
+                video_waiter=legacy_waiter,
+            )
+
+        self.assertEqual(["submitted"], submit_calls)
+        self.assertEqual(["right_path"], result["completed"])
+
+    def test_film_sdk_video_wait_tolerates_transient_poll_errors(self):
+        from film import film_sdk
+
+        responses = iter([
+            OSError("temporary network error"),
+            {"status": "running", "raw": {"status": "running"}},
+            {"status": "succeeded", "video_url": "https://example.invalid/video.mp4", "raw": {}},
+        ])
+        progress = []
+
+        def fake_query(task_id):
+            response = next(responses)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        def fake_download(url, destination):
+            Path(destination).write_bytes(b"fake-mp4")
+            return Path(destination)
+
+        with TemporaryDirectory() as tmp, patch.object(
+            film_sdk,
+            "query_video_task",
+            fake_query,
+        ), patch.object(film_sdk, "_download", fake_download), patch.object(
+            film_sdk.time,
+            "sleep",
+            lambda _seconds: None,
+        ):
+            output = Path(tmp) / "video.mp4"
+            result = film_sdk.wait_video_task(
+                "task-with-transient-error",
+                output,
+                timeout=30,
+                poll_interval=0,
+                progress_callback=progress.append,
+            )
+
+        self.assertEqual(str(output), result["path"])
+        self.assertEqual("poll_error", progress[0]["status"])
+        self.assertEqual("running", progress[1]["status"])
+        self.assertEqual("succeeded", progress[-1]["status"])
+
+    def test_film_sdk_video_wait_does_not_retry_permanent_query_errors(self):
+        from film import film_sdk
+
+        calls = []
+
+        def permanently_denied(task_id):
+            calls.append(task_id)
+            raise film_sdk.VideoTaskQueryError(
+                task_id,
+                "authorization denied",
+                status_code=403,
+                retryable=False,
+            )
+
+        with TemporaryDirectory() as tmp, patch.object(
+            film_sdk,
+            "query_video_task",
+            permanently_denied,
+        ), patch.object(film_sdk.time, "sleep", lambda _seconds: None):
+            with self.assertRaises(film_sdk.VideoTaskQueryError):
+                film_sdk.wait_video_task(
+                    "permanent-query-error",
+                    Path(tmp) / "video.mp4",
+                    timeout=30,
+                    poll_interval=0,
+                )
+
+        self.assertEqual(["permanent-query-error"], calls)
+
+    def test_film_sdk_video_wait_rejects_cancelled_terminal_state(self):
+        from film import film_sdk
+
+        with TemporaryDirectory() as tmp, patch.object(
+            film_sdk,
+            "query_video_task",
+            lambda _task_id: {"status": "cancelled", "raw": {"status": "cancelled"}},
+        ), patch.object(film_sdk.time, "sleep", lambda _seconds: None):
+            with self.assertRaises(film_sdk.VideoTaskTerminalError):
+                film_sdk.wait_video_task(
+                    "cancelled-task",
+                    Path(tmp) / "video.mp4",
+                    timeout=30,
+                    poll_interval=0,
+                )
+
+    def test_permanent_video_query_error_blocks_automatic_resubmit(self):
+        from film import film_sdk
+        from film import interactive_story_canvas as canvas
+
+        submit_calls = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def fake_submit(prompt, **kwargs):
+            submit_calls.append("submitted")
+            return {"task_id": "permission-blocked-task"}
+
+        wait_calls = []
+
+        def denied_waiter(task_id, save_path, **kwargs):
+            wait_calls.append("denied")
+            raise film_sdk.VideoTaskQueryError(task_id, "authorization denied", status_code=403)
+
+        def recovered_waiter(task_id, save_path, **kwargs):
+            wait_calls.append("recovered")
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.run_asset_action(project_dir, "node_image", node_id="right_path", image_generator=fake_image)
+            with self.assertRaises(film_sdk.VideoTaskQueryError):
+                canvas.run_asset_action(
+                    project_dir,
+                    "node_video",
+                    node_id="right_path",
+                    video_submitter=fake_submit,
+                    video_waiter=denied_waiter,
+                )
+            blocked = canvas.ensure_asset_manifest(project_dir)["nodes"]["right_path"]
+            recovered = canvas.run_asset_action(
+                project_dir,
+                "node_video",
+                node_id="right_path",
+                video_submitter=fake_submit,
+                video_waiter=recovered_waiter,
+            )
+
+        self.assertEqual(["submitted"], submit_calls)
+        self.assertEqual(["denied", "recovered"], wait_calls)
+        self.assertEqual("blocked", blocked["video_job"]["status"])
+        self.assertEqual(["right_path"], recovered["completed"])
 
     def test_regenerating_a_poster_invalidates_the_dependent_video(self):
         from film import interactive_story_canvas as canvas
@@ -328,6 +784,27 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertEqual("pending", node_asset["status"])
         self.assertEqual({}, node_asset["image_job"])
         self.assertEqual({}, node_asset["video_job"])
+
+    def test_common_batch_retry_skips_valid_completed_assets(self):
+        from film import interactive_story_canvas as canvas
+
+        image_calls = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            image_calls.append(str(save_path))
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            first = canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            second = canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+
+        self.assertEqual(4, len(first["completed"]))
+        self.assertEqual(4, len(image_calls))
+        self.assertEqual([], second["completed"])
+        self.assertEqual(4, len(second["skipped"]))
 
     def test_reference_assets_are_recomputed_with_only_the_best_match(self):
         from film import interactive_story_canvas as canvas
@@ -499,7 +976,91 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertIn('/?play=1&project=${encodeURIComponent(projectId)}', html)
         self.assertNotIn('fetch("/api/games/open"', html)
         self.assertIn("job.result?.skipped", html)
+        self.assertIn("job.current_item", html)
+        self.assertIn("job.message", html)
         self.assertNotIn("secret-sentinel-must-not-render", html)
+
+    def test_asset_manifest_synchronizes_project_asset_phase_counts(self):
+        from film import interactive_story_canvas as canvas
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.run_asset_action(project_dir, "node_image", node_id="right_path", image_generator=fake_image)
+            manifest = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+
+        phase = manifest["phases"]["game_assets"]
+        self.assertEqual("pending", phase["status"])
+        self.assertEqual(4, phase["common_done"])
+        self.assertEqual(4, phase["common_total"])
+        self.assertEqual(1, phase["posters_done"])
+        self.assertEqual(5, phase["nodes_total"])
+        self.assertEqual(0, phase["videos_done"])
+
+    def test_asset_phase_sync_preserves_blocked_state_on_read(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            manifest_path = project_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["phases"]["game_assets"] = {"status": "blocked", "reason": "manual review"}
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+            canvas.ensure_asset_manifest(project_dir)
+            synchronized = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        self.assertEqual("blocked", synchronized["phases"]["game_assets"]["status"])
+        self.assertEqual("manual review", synchronized["phases"]["game_assets"]["reason"])
+
+    def test_asset_phase_running_wins_over_stale_complete_paths(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            assets = canvas.ensure_asset_manifest(project_dir)
+            for node_id, item in assets["nodes"].items():
+                poster = project_dir / "shots" / f"{node_id}.png"
+                video = project_dir / "shots" / f"{node_id}.mp4"
+                poster.write_bytes(b"poster")
+                video.write_bytes(b"video")
+                item.update({"status": "done", "poster": f"shots/{node_id}.png", "video": f"shots/{node_id}.mp4"})
+            assets["nodes"]["opening"]["status"] = "video_running"
+            (project_dir / "asset_manifest.json").write_text(
+                json.dumps(assets, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            canvas._sync_project_asset_phase(project_dir, assets)
+            manifest = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+
+        self.assertEqual("running", manifest["phases"]["game_assets"]["status"])
+
+    def test_blocked_asset_phase_rejects_generation_before_model_call(self):
+        from film import interactive_story_canvas as canvas
+
+        image_calls = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            image_calls.append(str(save_path))
+            raise AssertionError("model must not be called")
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            manifest_path = project_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["phases"]["game_assets"] = {"status": "blocked", "reason": "contract failed"}
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+            with self.assertRaisesRegex(RuntimeError, "blocked"):
+                canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+
+        self.assertEqual([], image_calls)
 
     def test_loading_canvas_polls_project_job_and_replaces_on_success(self):
         from film import interactive_story_canvas as canvas
@@ -748,6 +1309,161 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertIn("重启", recovered["error"])
         self.assertEqual("failed", recovered_assets["nodes"]["left_path"]["status"])
         self.assertEqual("failed", recovered_assets["nodes"]["left_path"]["image_job"]["status"])
+
+    def test_restart_marks_submitted_video_as_interrupted_for_resume(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            jobs_dir = project_dir / "logs" / "interactive_asset_jobs"
+            jobs_dir.mkdir(parents=True)
+            stale_job = {
+                "schema": "vibefilming.interactive_asset_job.v1",
+                "job_id": "stale-video-job",
+                "project_id": "canvas_project",
+                "action": "node_video",
+                "node_id": "opening",
+                "common_asset_id": "",
+                "status": "running",
+                "progress": 55,
+                "created_at": 1,
+                "result": None,
+                "error": "",
+            }
+            (jobs_dir / "stale-video-job.json").write_text(json.dumps(stale_job), encoding="utf-8")
+            assets = canvas.ensure_asset_manifest(project_dir)
+            assets["nodes"]["opening"].update({
+                "status": "video_running",
+                "video_job": {"status": "running", "task_id": "seedance-resume-42"},
+            })
+            (project_dir / "asset_manifest.json").write_text(
+                json.dumps(assets, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            canvas._RUNNING_JOBS.clear()
+            try:
+                with patch.object(ws, "PROJECTS_ROOT", root):
+                    recovered = canvas.read_asset_job("canvas_project", "stale-video-job")
+                    recovered_assets = canvas.ensure_asset_manifest(project_dir)
+            finally:
+                canvas._RUNNING_JOBS.clear()
+
+        video_job = recovered_assets["nodes"]["opening"]["video_job"]
+        self.assertEqual("failed", recovered["status"])
+        self.assertEqual("image_ready", recovered_assets["nodes"]["opening"]["status"])
+        self.assertEqual("interrupted", video_job["status"])
+        self.assertEqual("seedance-resume-42", video_job["task_id"])
+
+    def test_restart_keeps_taskless_video_submission_unknown(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            jobs_dir = project_dir / "logs" / "interactive_asset_jobs"
+            jobs_dir.mkdir(parents=True)
+            stale_job = {
+                "schema": "vibefilming.interactive_asset_job.v1",
+                "job_id": "unknown-submit-job",
+                "project_id": "canvas_project",
+                "action": "node_video",
+                "node_id": "opening",
+                "common_asset_id": "",
+                "status": "running",
+                "progress": 15,
+                "created_at": 1,
+                "result": None,
+                "error": "",
+            }
+            (jobs_dir / "unknown-submit-job.json").write_text(json.dumps(stale_job), encoding="utf-8")
+            assets = canvas.ensure_asset_manifest(project_dir)
+            assets["nodes"]["opening"].update({
+                "status": "video_running",
+                "video_job": {
+                    "status": "submitting",
+                    "submission_attempt_id": "attempt-before-crash",
+                },
+            })
+            (project_dir / "asset_manifest.json").write_text(
+                json.dumps(assets, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            canvas._RUNNING_JOBS.clear()
+            try:
+                with patch.object(ws, "PROJECTS_ROOT", root):
+                    canvas.read_asset_job("canvas_project", "unknown-submit-job")
+                    recovered_assets = canvas.ensure_asset_manifest(project_dir)
+            finally:
+                canvas._RUNNING_JOBS.clear()
+
+        video_job = recovered_assets["nodes"]["opening"]["video_job"]
+        self.assertEqual("image_ready", recovered_assets["nodes"]["opening"]["status"])
+        self.assertEqual("submission_unknown", video_job["status"])
+        self.assertEqual("attempt-before-crash", video_job["submission_attempt_id"])
+
+    def test_restart_does_not_downgrade_completed_asset_state(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            jobs_dir = project_dir / "logs" / "interactive_asset_jobs"
+            jobs_dir.mkdir(parents=True)
+            stale_job = {
+                "schema": "vibefilming.interactive_asset_job.v1",
+                "job_id": "outer-job-not-finished",
+                "project_id": "canvas_project",
+                "action": "node_image",
+                "node_id": "opening",
+                "common_asset_id": "",
+                "status": "running",
+                "progress": 95,
+                "created_at": 1,
+                "result": None,
+                "error": "",
+            }
+            (jobs_dir / "outer-job-not-finished.json").write_text(json.dumps(stale_job), encoding="utf-8")
+            assets = canvas.ensure_asset_manifest(project_dir)
+            assets["nodes"]["opening"].update({
+                "status": "image_ready",
+                "image_job": {"status": "done", "finished_at": 2},
+            })
+            (project_dir / "asset_manifest.json").write_text(
+                json.dumps(assets, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            canvas._RUNNING_JOBS.clear()
+            try:
+                with patch.object(ws, "PROJECTS_ROOT", root):
+                    canvas.read_asset_job("canvas_project", "outer-job-not-finished")
+                    recovered = canvas.ensure_asset_manifest(project_dir)["nodes"]["opening"]
+            finally:
+                canvas._RUNNING_JOBS.clear()
+
+        self.assertEqual("image_ready", recovered["status"])
+        self.assertEqual("done", recovered["image_job"]["status"])
+
+    def test_custom_prompts_survive_manifest_normalization(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            assets_path = project_dir / "asset_manifest.json"
+            assets = json.loads(assets_path.read_text(encoding="utf-8"))
+            assets["nodes"]["opening"].update({
+                "image_prompt": "CUSTOM IMAGE PROMPT",
+                "video_prompt": "CUSTOM VIDEO PROMPT",
+            })
+            assets_path.write_text(json.dumps(assets, ensure_ascii=False), encoding="utf-8")
+
+            normalized = canvas.ensure_asset_manifest(project_dir)
+
+        self.assertEqual("CUSTOM IMAGE PROMPT", normalized["nodes"]["opening"]["image_prompt"])
+        self.assertEqual("CUSTOM VIDEO PROMPT", normalized["nodes"]["opening"]["video_prompt"])
 
     def test_asset_job_ids_cannot_escape_the_project_job_directory(self):
         from film import interactive_story_canvas as canvas

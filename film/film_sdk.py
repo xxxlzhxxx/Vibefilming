@@ -93,6 +93,13 @@ MODEL_VIDEO = get_model("video", "doubao-seedance-2-0-260128")  # 标准版（�
 
 
 # ============== HTTP helper ==============
+class HTTPResponseError(RuntimeError):
+    def __init__(self, status_code: int, url: str, detail: str):
+        super().__init__(f"HTTP {status_code} on {url}: {detail[:300]}")
+        self.status_code = status_code
+        self.url = url
+
+
 def _http_post(url: str, body: dict, timeout: int = 180) -> dict:
     key = get_ark_key()
     if not key:
@@ -107,7 +114,7 @@ def _http_post(url: str, body: dict, timeout: int = 180) -> dict:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         body_text = e.read().decode("utf-8", "ignore")
-        raise RuntimeError(f"HTTP {e.code} on {url}: {body_text[:300]}")
+        raise HTTPResponseError(e.code, url, body_text) from e
 
 
 def _http_get(url: str, timeout: int = 60) -> dict:
@@ -636,6 +643,46 @@ def gen_image(prompt: str, save_path: Path,
 
 
 # ============== Seedance（异步） ==============
+class VideoTaskError(RuntimeError):
+    """Base error for a persisted Seedance task."""
+
+
+class VideoTaskQueryError(VideoTaskError):
+    def __init__(
+        self,
+        task_id: str,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        retryable: bool = False,
+    ):
+        super().__init__(message)
+        self.task_id = task_id
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+class VideoTaskTerminalError(VideoTaskError):
+    def __init__(self, task_id: str, status: str, raw: dict):
+        error = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+        code = str(error.get("code") or status)
+        super().__init__(f"Seedance task {task_id} ended with {status}: {code}")
+        self.task_id = task_id
+        self.status = status
+        self.error_code = code
+        self.raw = raw
+
+
+class VideoTaskPollInterrupted(TimeoutError, VideoTaskError):
+    def __init__(self, task_id: str, message: str):
+        super().__init__(message)
+        self.task_id = task_id
+
+
+class VideoTaskSubmissionUnknown(VideoTaskError):
+    """The create request may have been accepted, but no task ID is available."""
+
+
 def submit_video_task(prompt: str,
                       reference_images: Optional[list] = None,
                       reference_video_url: Optional[str] = None,
@@ -686,13 +733,42 @@ def submit_video_task(prompt: str,
         body["generate_audio"] = True
     if seed is not None:
         body["seed"] = int(seed)
-    raw = _http_post(f"{get_ark_base()}/contents/generations/tasks", body)
-    return {"task_id": raw.get("id"), "model": MODEL_VIDEO, "raw": raw, "body": body}
+    try:
+        raw = _http_post(f"{get_ark_base()}/contents/generations/tasks", body)
+    except HTTPResponseError as exc:
+        if 500 <= exc.status_code < 600:
+            raise VideoTaskSubmissionUnknown(
+                "Seedance submission response is unknown; automatic resubmission is unsafe"
+            ) from exc
+        raise
+    except (json.JSONDecodeError, urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        raise VideoTaskSubmissionUnknown(
+            "Seedance submission response is unknown; automatic resubmission is unsafe"
+        ) from exc
+    task_id = str(raw.get("id") or "")
+    if not task_id:
+        raise VideoTaskSubmissionUnknown(
+            "Seedance submission returned without a task ID; automatic resubmission is unsafe"
+        )
+    return {"task_id": task_id, "model": MODEL_VIDEO, "raw": raw, "body": body}
 
 
 def query_video_task(task_id: str) -> dict:
     """查询 Seedance 任务状态。返回 {status, video_url?, raw}"""
-    raw = _http_get(f"{get_ark_base()}/contents/generations/tasks/{task_id}")
+    try:
+        raw = _http_get(f"{get_ark_base()}/contents/generations/tasks/{task_id}")
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "ignore")[:300]
+        except Exception:
+            detail = ""
+        retryable = exc.code in {408, 409, 425, 429, 500, 502, 503, 504}
+        raise VideoTaskQueryError(
+            task_id,
+            f"Seedance task query HTTP {exc.code}: {detail or exc.reason}",
+            status_code=exc.code,
+            retryable=retryable,
+        ) from exc
     status = raw.get("status")
     content = raw.get("content", {}) or {}
     video_url = content.get("video_url") or raw.get("video_url")
@@ -706,18 +782,69 @@ def cancel_video_task(task_id: str) -> dict:
 
 
 def wait_video_task(task_id: str, save_path: Path, timeout: int = 600,
-                    poll_interval: int = 10) -> dict:
+                    poll_interval: int = 10, progress_callback=None,
+                    max_poll_errors: int = 3) -> dict:
     """阻塞等待 + 下载。agent 一般不直接用，更多用 submit + query。"""
-    deadline = time.time() + timeout
+    started_at = time.time()
+    deadline = started_at + timeout
+    consecutive_errors = 0
     while time.time() < deadline:
         time.sleep(poll_interval)
-        st = query_video_task(task_id)
+        try:
+            st = query_video_task(task_id)
+            consecutive_errors = 0
+        except VideoTaskQueryError as exc:
+            if not exc.retryable:
+                raise
+            consecutive_errors += 1
+            if progress_callback:
+                progress_callback({
+                    "status": "poll_error",
+                    "elapsed": max(0.0, time.time() - started_at),
+                    "timeout": timeout,
+                    "error": str(exc),
+                    "consecutive_errors": consecutive_errors,
+                })
+            if consecutive_errors > max_poll_errors:
+                raise VideoTaskPollInterrupted(task_id, str(exc)) from exc
+            continue
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            consecutive_errors += 1
+            if progress_callback:
+                progress_callback({
+                    "status": "poll_error",
+                    "elapsed": max(0.0, time.time() - started_at),
+                    "timeout": timeout,
+                    "error": str(exc),
+                    "consecutive_errors": consecutive_errors,
+                })
+            if consecutive_errors > max_poll_errors:
+                raise VideoTaskPollInterrupted(task_id, str(exc)) from exc
+            continue
+        if progress_callback:
+            progress_callback({
+                "status": st.get("status") or "unknown",
+                "elapsed": max(0.0, time.time() - started_at),
+                "timeout": timeout,
+            })
         if st["status"] == "succeeded":
+            if not st.get("video_url"):
+                raise VideoTaskQueryError(
+                    task_id,
+                    f"Seedance task {task_id} succeeded without video_url",
+                    retryable=False,
+                )
             p = _download(st["video_url"], Path(save_path))
             return {"path": str(p), "raw": st["raw"]}
-        if st["status"] == "failed":
-            raise RuntimeError(f"Seedance 任务失败：{st['raw']}")
-    raise TimeoutError(f"Seedance 任务 {task_id} 轮询超时 {timeout}s")
+        if st["status"] in {"failed", "cancelled"}:
+            raise VideoTaskTerminalError(task_id, st["status"], st.get("raw") or {})
+        if st["status"] not in {"queued", "running"}:
+            raise VideoTaskQueryError(
+                task_id,
+                f"Seedance task {task_id} returned unknown status: {st['status']!r}",
+                retryable=False,
+            )
+    raise VideoTaskPollInterrupted(task_id, f"Seedance 任务 {task_id} 轮询超时 {timeout}s")
 
 
 # ============== ffmpeg 工具 ==============
