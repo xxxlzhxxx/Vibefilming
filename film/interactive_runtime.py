@@ -142,6 +142,16 @@ def _start_game_job(brief: str, template_id: str | None, project_id: str | None)
                 template_id=template_id,
                 progress_callback=update,
             )
+            result = dict(result)
+            if str(result.get("template_id") or "") in {"branching_cinema", "branching_cinema_v1"}:
+                try:
+                    from . import interactive_story_canvas
+
+                    asset_job = interactive_story_canvas.start_asset_job(project_id, "auto_pipeline")
+                    result["asset_job_id"] = asset_job["job_id"]
+                    result["asset_generation"] = asset_job.get("status") or "queued"
+                except Exception as exc:
+                    result["asset_generation_error"] = str(exc)
             with _JOB_LOCK:
                 current = _read_job(job_id)
                 current["status"] = "succeeded"

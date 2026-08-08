@@ -1949,13 +1949,20 @@ def render_story_canvas(project_id: str) -> str:
     .choice-row { padding: 7px 0; border-top: 1px solid #edf0f2; font-size: 11px; }
     .choice-row small { display: block; margin-top: 3px; color: var(--muted); }
     .prompt { width: 100%; min-height: 92px; resize: vertical; border: 1px solid var(--line); border-radius: 5px; padding: 8px; color: #4f555b; background: var(--surface-soft); font: 10px/1.5 ui-monospace, monospace; }
+    .reference-groups { display: grid; gap: 10px; }
+    .reference-group { margin: 0; padding: 0; border: 0; }
+    .reference-group legend { margin-bottom: 5px; color: var(--muted); font-size: 10px; font-weight: 700; }
+    .reference-option { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 7px; align-items: center; min-height: 30px; border-top: 1px solid #edf0f2; font-size: 11px; }
+    .reference-option input { width: 14px; height: 14px; margin: 0; accent-color: var(--cyan); }
+    .reference-option small { color: var(--muted); font-size: 9px; }
+    .save-config { width: 100%; margin-top: 10px; }
     .drawer-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
     .error { margin-top: 8px; color: var(--red); font-size: 10px; line-height: 1.45; }
     @media (max-width: 820px) {
       .summary { display: none; }
       .workspace { grid-template-columns: 1fr; }
       .sidebar { display: none; }
-      .toolbar .command:not(.primary) { display: none; }
+      .toolbar .command:not(.primary):not([data-action="auto_pipeline"]) { display: none; }
       .brand { min-width: 0; }
     }
   </style>
@@ -1965,9 +1972,7 @@ def render_story_canvas(project_id: str) -> str:
     <div class="brand"><strong id="project-title">__TITLE__</strong><span>互动剧制作画布</span></div>
     <div id="summary" class="summary"></div>
     <div class="toolbar">
-      <button class="command" data-action="common">生成公共设定</button>
-      <button class="command" data-action="batch_images">批量生成场景图</button>
-      <button class="command" data-action="batch_videos">批量生成视频</button>
+      <button class="command" data-action="auto_pipeline">生成全部素材</button>
       <button id="refresh" class="command">刷新</button>
       <button id="play" class="command primary">试玩</button>
     </div>
@@ -2126,16 +2131,28 @@ def render_story_canvas(project_id: str) -> str:
         : ["interrupted", "blocked"].includes(videoJobStatus)
         ? "继续查询视频"
         : node.asset.video ? "重新生成视频" : "生成视频";
+      const selectedReferences = new Set(node.asset.reference_assets || []);
+      const groupLabels = {character:"角色", location:"场景", prop:"道具", style:"视觉风格"};
+      const referenceGroups = Object.entries(groupLabels).map(([kind, label]) => {
+        const items = (data.common_assets || []).filter(item => item.kind === kind);
+        if (!items.length) return "";
+        return `<fieldset class="reference-group"><legend>${label}</legend>${items.map(item => `
+          <label class="reference-option"><input type="checkbox" data-node-reference value="${esc(item.id)}" ${selectedReferences.has(item.id) ? "checked" : ""}><span>${esc(item.title)}</span><small class="status ${status(item.status)}">${esc(item.status)}</small></label>`).join("")}</fieldset>`;
+      }).join("");
       $("drawer-body").innerHTML = `
         ${media(node.asset, "drawer-media")}
         <section class="drawer-section"><h3>场景内容</h3><p>${esc(node.subtitle)}${node.dialogue ? `\n\n${esc(node.dialogue)}` : ""}</p></section>
         <section class="drawer-section"><h3>${node.ending ? "结局" : "选择分支"}</h3>${choices || `<p>${esc(typeof node.ending === "string" ? node.ending : JSON.stringify(node.ending || {}))}</p>`}</section>
-        <section class="drawer-section"><h3>场景图 Prompt</h3><textarea class="prompt" readonly>${esc(node.asset.image_prompt)}</textarea></section>
-        <section class="drawer-section"><h3>视频 Prompt</h3><textarea class="prompt" readonly>${esc(node.asset.video_prompt)}</textarea><div class="drawer-actions"><button class="command" id="node-image" ${missingRefs.length ? "disabled" : ""}>${node.asset.poster ? "重新生成场景图" : "生成场景图"}</button><button class="command primary" id="node-video" ${node.asset.poster ? "" : "disabled"}>${videoLabel}</button></div>${referenceError ? `<div class="error">${esc(referenceError)}</div>` : ""}${node.asset.error ? `<div class="error">${esc(node.asset.error)}</div>` : ""}</section>`;
-      $("node-image").onclick = () => runAction("node_image", node.id);
-      $("node-video").onclick = () => {
+        <section class="drawer-section"><h3>参考素材</h3><div class="reference-groups">${referenceGroups}</div></section>
+        <section class="drawer-section"><h3>场景图 Prompt</h3><textarea class="prompt" id="image-prompt">${esc(node.asset.image_prompt)}</textarea></section>
+        <section class="drawer-section"><h3>视频 Prompt</h3><textarea class="prompt" id="video-prompt">${esc(node.asset.video_prompt)}</textarea><button class="command save-config" id="save-node-config">保存设置</button><div class="drawer-actions"><button class="command" id="node-image" ${missingRefs.length ? "disabled" : ""}>${node.asset.poster ? "重新生成场景图" : "生成场景图"}</button><button class="command primary" id="node-video" ${node.asset.poster ? "" : "disabled"}>${videoLabel}</button></div>${referenceError ? `<div class="error">${esc(referenceError)}</div>` : ""}${node.asset.error ? `<div class="error">${esc(node.asset.error)}</div>` : ""}</section>`;
+      $("save-node-config").onclick = () => saveNodeConfiguration(node.id);
+      $("node-image").onclick = async () => {
+        if (await saveNodeConfiguration(node.id, true)) runAction("node_image", node.id);
+      };
+      $("node-video").onclick = async () => {
         if (videoAction === "node_video_resubmit" && !window.confirm("请先在方舟任务列表核对上次提交。确认重新提交可能产生新的计费任务，是否继续？")) return;
-        runAction(videoAction, node.id);
+        if (await saveNodeConfiguration(node.id, true)) runAction(videoAction, node.id);
       };
       $("drawer").classList.add("open"); $("drawer").setAttribute("aria-hidden", "false");
     }
@@ -2144,6 +2161,19 @@ def render_story_canvas(project_id: str) -> str:
     async function refreshData() {
       const response = await fetch(`${payloadUrl}?ts=${Date.now()}`, {cache:"no-store"});
       const result = await response.json(); if (!response.ok) throw new Error(result.error || "画布刷新失败"); data = result; renderAll();
+    }
+    async function saveNodeConfiguration(nodeId, quiet = false) {
+      const imagePrompt = $("image-prompt").value.trim();
+      const videoPrompt = $("video-prompt").value.trim();
+      const referenceAssets = Array.from(document.querySelectorAll("[data-node-reference]:checked")).map(input => input.value);
+      if (!imagePrompt || !videoPrompt) { showJob("场景图和视频 Prompt 不能为空"); return false; }
+      const response = await fetch(`${payloadUrl}/nodes/${encodeURIComponent(nodeId)}`, {method:"PATCH", headers:{"Content-Type":"application/json"}, body:JSON.stringify({image_prompt:imagePrompt, video_prompt:videoPrompt, reference_assets:referenceAssets})});
+      const result = await response.json();
+      if (!response.ok) { showJob(result.error || "节点设置保存失败"); return false; }
+      data.nodes = data.nodes.map(node => node.id === nodeId ? result : node);
+      renderAll();
+      if (!quiet) showJob("节点设置已保存");
+      return true;
     }
     async function runAction(action, nodeId = "", commonAssetId = "") {
       showJob("任务正在提交…");

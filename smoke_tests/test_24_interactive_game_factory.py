@@ -42,6 +42,74 @@ class InteractiveGameFactoryTest(unittest.TestCase):
         )
         self.assertEqual(f"/?job={result['job_id']}", result["job_url"])
 
+    def test_successful_game_job_starts_automatic_asset_pipeline(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generated = {
+                "project_id": "auto_project",
+                "project_dir": str(root / "auto_project"),
+                "template_id": "branching_cinema",
+                "test_status": "passed",
+            }
+            with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                interactive_game_factory,
+                "create_agent_game_project",
+                return_value=generated,
+            ), patch.object(
+                canvas,
+                "start_asset_job",
+                return_value={"job_id": "asset-auto-1", "status": "queued"},
+            ) as start_assets, patch.object(
+                interactive_runtime.threading.Thread,
+                "start",
+                lambda thread: thread.run(),
+            ):
+                started = interactive_runtime._start_game_job(
+                    "自动生成一部互动短剧",
+                    "branching_cinema",
+                    "auto_project",
+                )
+                persisted = interactive_runtime._read_job(started["job_id"])
+
+        start_assets.assert_called_once_with("auto_project", "auto_pipeline")
+        self.assertEqual("succeeded", persisted["status"])
+        self.assertEqual("asset-auto-1", persisted["result"]["asset_job_id"])
+
+    def test_asset_pipeline_start_failure_does_not_fail_story_job(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                interactive_game_factory,
+                "create_agent_game_project",
+                return_value={
+                    "project_id": "auto_project",
+                    "project_dir": str(root / "auto_project"),
+                    "template_id": "branching_cinema",
+                    "test_status": "passed",
+                },
+            ), patch.object(
+                canvas,
+                "start_asset_job",
+                side_effect=RuntimeError("asset queue unavailable"),
+            ), patch.object(
+                interactive_runtime.threading.Thread,
+                "start",
+                lambda thread: thread.run(),
+            ):
+                started = interactive_runtime._start_game_job(
+                    "自动生成一部互动短剧",
+                    "branching_cinema",
+                    "auto_project",
+                )
+                persisted = interactive_runtime._read_job(started["job_id"])
+
+        self.assertEqual("succeeded", persisted["status"])
+        self.assertIn("asset queue unavailable", persisted["result"]["asset_generation_error"])
+
     def test_game_job_state_is_written_through_an_atomic_temporary_file(self):
         observed_paths = []
         original_write_text = Path.write_text

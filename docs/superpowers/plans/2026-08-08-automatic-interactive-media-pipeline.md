@@ -130,7 +130,7 @@ Expected: PASS.
 - Produces: game-job result field `asset_job_id` when automatic generation starts.
 - Produces: editable drawer controls and a `生成全部素材` retry action.
 
-- [ ] **Step 1: Write failing automatic-start and rendered-UI tests**
+- [x] **Step 1: Write failing automatic-start and rendered-UI tests**
 
 Add a synchronous worker test proving a successful branching project starts exactly one pipeline job after contracts pass. Add HTML assertions for editable prompt fields, grouped reference checkboxes, save request code, manual pipeline retry, and existing confirmed video resubmission.
 
@@ -150,17 +150,17 @@ self.assertIn("保存设置", html)
 self.assertIn('method: "PATCH"', html)
 ```
 
-- [ ] **Step 2: Run the focused tests and verify RED**
+- [x] **Step 2: Run the focused tests and verify RED**
 
 Run the new test methods in `test_24_interactive_game_factory` and `test_25_interactive_story_canvas`.
 
 Expected: FAIL because automatic start and editable controls are absent.
 
-- [ ] **Step 3: Implement start hook and canvas editing**
+- [x] **Step 3: Implement start hook and canvas editing**
 
 Start the asset job after `create_agent_game_project` succeeds and before the game job is persisted as succeeded. Do not fail the completed story job if pipeline startup fails; record `asset_generation_error` instead. Replace read-only prompts with editable fields, render reference checkboxes from project data, persist via PATCH, refresh payload after save, and route the toolbar retry through `auto_pipeline`.
 
-- [ ] **Step 4: Run focused runtime and rendering tests**
+- [x] **Step 4: Run focused runtime and rendering tests**
 
 Run all tests in `smoke_tests.test_24_interactive_game_factory` and `smoke_tests.test_25_interactive_story_canvas`.
 

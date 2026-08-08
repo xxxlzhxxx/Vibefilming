@@ -1225,6 +1225,25 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertIn('const projectId = "中文项目";', html)
         self.assertIn("/api/projects/%E4%B8%AD%E6%96%87%E9%A1%B9%E7%9B%AE/story-canvas", html)
 
+    def test_canvas_renders_editable_node_media_controls(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_project(root)
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                html = canvas.render_story_canvas("canvas_project")
+
+        self.assertIn('data-action="auto_pipeline"', html)
+        self.assertIn("生成全部素材", html)
+        self.assertIn('id="image-prompt"', html)
+        self.assertIn('id="video-prompt"', html)
+        self.assertIn("data-node-reference", html)
+        self.assertIn("保存设置", html)
+        self.assertIn('method:"PATCH"', html)
+        self.assertIn("核对后重新提交", html)
+
     def test_film_sdk_prefers_ark_environment_model_aliases(self):
         from film import film_sdk
 
