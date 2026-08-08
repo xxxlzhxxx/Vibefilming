@@ -171,26 +171,26 @@ Expected: PASS.
 **Files:**
 - Modify: this plan to record completion.
 
-- [ ] **Step 1: Run the complete automated suite**
+- [x] **Step 1: Run the complete automated suite**
 
 Run: `.venv/bin/python -m unittest discover -s smoke_tests -p 'test_*.py' -v`
 
 Expected: all tests pass.
 
-- [ ] **Step 2: Run static validation**
+- [x] **Step 2: Run static validation**
 
 Run: `.venv/bin/python -m compileall -q film smoke_tests && node --check film/codex_game_agent_runner.mjs && git diff --check`
 
 Expected: exit code 0.
 
-- [ ] **Step 3: Run a bounded real-model verification**
+- [x] **Step 3: Run a bounded real-model verification**
 
 Source `/Users/bytedance/.codex/llm/ark.env`, create or reuse an original small branching project, and verify automatic generation reaches at least one valid shared reference, poster, and video without printing credentials.
 
-- [ ] **Step 4: Restart and verify the local service**
+- [x] **Step 4: Restart and verify the local service**
 
 Restart the `com.codex.vibefilming8790` user service, verify home/canvas/API/player return HTTP 200, and inspect the canvas at desktop and mobile widths without overlapping controls.
 
-- [ ] **Step 5: Commit implementation files only**
+- [x] **Step 5: Commit implementation files only**
 
 Stage the plan, Python modules, and smoke tests. Leave unrelated `node_modules/` untracked.

@@ -1711,6 +1711,142 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertEqual("succeeded", job["status"])
         self.assertTrue(job["result"]["no_op"])
 
+    def test_auto_pipeline_worker_persists_partial_child_status(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        class ImmediateThread:
+            def __init__(self, target, **kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        partial_result = {
+            "action": "auto_pipeline",
+            "status": "partial",
+            "completed": [],
+            "failed": {},
+            "skipped": {"posters:opening": "missing dependency"},
+            "stages": {},
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_project(root)
+            canvas._RUNNING_JOBS.clear()
+            try:
+                with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                    canvas,
+                    "run_asset_action",
+                    return_value=partial_result,
+                ), patch.object(threading, "Thread", ImmediateThread):
+                    job = canvas.start_asset_job("canvas_project", "auto_pipeline")
+                    persisted = canvas.read_asset_job("canvas_project", job["job_id"])
+            finally:
+                canvas._RUNNING_JOBS.clear()
+
+        self.assertEqual("partial", persisted["status"])
+        self.assertIn("部分", persisted["message"])
+
+    def test_submission_unknown_video_prevents_auto_pipeline_noop(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def fake_submit(prompt, **kwargs):
+            return {"task_id": "complete-task"}
+
+        def fake_wait(task_id, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            canvas.run_asset_action(
+                project_dir,
+                "auto_pipeline",
+                image_generator=fake_image,
+                video_submitter=fake_submit,
+                video_waiter=fake_wait,
+            )
+            assets_path = project_dir / "asset_manifest.json"
+            assets = json.loads(assets_path.read_text(encoding="utf-8"))
+            assets["nodes"]["opening"]["video_job"] = {
+                "status": "submission_unknown",
+                "submission_attempt_id": "lost-response",
+            }
+            assets_path.write_text(json.dumps(assets, ensure_ascii=False), encoding="utf-8")
+            canvas._RUNNING_JOBS.clear()
+            try:
+                with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                    threading.Thread,
+                    "start",
+                    lambda self: None,
+                ):
+                    job = canvas.start_asset_job("canvas_project", "auto_pipeline")
+            finally:
+                canvas._RUNNING_JOBS.clear()
+
+        self.assertEqual("queued", job["status"])
+        self.assertFalse((job.get("result") or {}).get("no_op", False))
+
+    def test_node_configuration_replaces_unresolved_story_references(self):
+        from film import interactive_story_canvas as canvas
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            story_path = project_dir / "story_graph.json"
+            story = json.loads(story_path.read_text(encoding="utf-8"))
+            story["nodes"]["opening"]["asset_requirements"]["continuity_refs"].append(
+                "undeclared_reference"
+            )
+            story_path.write_text(json.dumps(story, ensure_ascii=False), encoding="utf-8")
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            canvas.update_node_configuration(
+                project_dir,
+                "opening",
+                image_prompt="EDITED IMAGE PROMPT",
+                video_prompt="EDITED VIDEO PROMPT",
+                reference_assets=["character:detective", "location:station"],
+            )
+            result = canvas.run_asset_action(
+                project_dir,
+                "node_image",
+                node_id="opening",
+                image_generator=fake_image,
+            )
+            persisted = canvas.ensure_asset_manifest(project_dir)["nodes"]["opening"]
+
+        self.assertEqual(["opening"], result["completed"])
+        self.assertEqual([], persisted["unresolved_references"])
+
+    def test_canvas_polling_preserves_dirty_node_editor(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_project(root)
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                html = canvas.render_story_canvas("canvas_project")
+
+        self.assertIn("let drawerDirty = false", html)
+        self.assertIn('addEventListener("input", markDrawerDirty)', html)
+        self.assertIn('addEventListener("change", markDrawerDirty)', html)
+        self.assertIn("renderAll(drawerDirty)", html)
+        self.assertIn("if (selectedId && !preserveDrawer)", html)
+
     def test_runtime_updates_node_configuration(self):
         from http.server import ThreadingHTTPServer
         from film import interactive_runtime

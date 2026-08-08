@@ -363,6 +363,8 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
             status = "video_running"
         elif status == "failed" or image_job_status == "failed" or video_job_status == "failed":
             status = "failed"
+        elif video_job_status in {"submission_unknown", "blocked", "interrupted"}:
+            status = "image_ready" if poster else "failed"
         elif video:
             status = "done"
         elif poster:
@@ -393,6 +395,9 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
             and all(isinstance(item, str) and item in normalized_common for item in previous_selected)
         ):
             selected = list(dict.fromkeys(previous_selected))
+        references_customized = bool(previous.get("references_customized"))
+        if references_customized:
+            unresolved = []
         image_prompt, video_prompt = _node_prompts(node_id, node, bible)
         normalized_nodes[node_id] = {
             **previous,
@@ -402,6 +407,7 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
             "image_prompt": _migrate_media_prompt(previous.get("image_prompt"), image_prompt),
             "video_prompt": _migrate_media_prompt(previous.get("video_prompt"), video_prompt),
             "reference_assets": selected,
+            "references_customized": references_customized,
             "unresolved_references": unresolved,
             "image_job": image_job,
             "video_job": video_job,
@@ -585,6 +591,8 @@ def update_node_configuration(
             "image_prompt": image_prompt.strip(),
             "video_prompt": video_prompt.strip(),
             "reference_assets": selected,
+            "references_customized": True,
+            "unresolved_references": [],
         })
         _write_json_atomic(project_dir / "asset_manifest.json", assets)
         _sync_project_asset_phase(project_dir, assets)
@@ -602,6 +610,15 @@ def _asset_pipeline_complete(project_dir: Path, assets: dict[str, Any]) -> bool:
     ) and all(
         isinstance(item, dict)
         and item.get("status") == "done"
+        and str((item.get("video_job") or {}).get("status") or "") not in {
+            "queued",
+            "running",
+            "submitting",
+            "submission_unknown",
+            "blocked",
+            "interrupted",
+            "failed",
+        }
         and _asset_file(project_dir, item.get("poster")) is not None
         and _asset_file(project_dir, item.get("video")) is not None
         for item in nodes.values()
@@ -1195,7 +1212,17 @@ def run_asset_action(
         targets = list((assets.get("nodes") or {}).items())
         for index, (current_id, item) in enumerate(targets):
             emit(current_id, index, len(targets), "正在处理节点视频")
-            if item.get("video"):
+            video_job = item.get("video_job") if isinstance(item.get("video_job"), dict) else {}
+            video_job_incomplete = str(video_job.get("status") or "") in {
+                "queued",
+                "running",
+                "submitting",
+                "submission_unknown",
+                "blocked",
+                "interrupted",
+                "failed",
+            }
+            if item.get("video") and not video_job_incomplete:
                 skipped[current_id] = "video already exists"
                 emit(current_id, index + 1, len(targets), "节点已有视频，已跳过")
                 continue
@@ -1507,10 +1534,18 @@ def start_asset_job(
                 common_asset_id=common_asset_id,
                 progress_callback=persist_progress,
             )
+            result_status = str(result.get("status") or "")
+            persisted_status = (
+                result_status
+                if result_status in {"succeeded", "partial", "failed"}
+                else "partial"
+                if result.get("failed")
+                else "succeeded"
+            )
             job.update({
-                "status": "partial" if result.get("failed") else "succeeded",
+                "status": persisted_status,
                 "progress": 100,
-                "message": "素材任务完成，部分项目失败" if result.get("failed") else "素材任务完成",
+                "message": "素材任务完成，部分项目失败" if persisted_status == "partial" else "素材任务完成",
                 "result": result,
                 "finished_at": time.time(),
             })
@@ -2014,6 +2049,7 @@ def render_story_canvas(project_id: str) -> str:
     let data = JSON.parse(document.getElementById("initial-data").textContent);
     let positions = new Map();
     let selectedId = "";
+    let drawerDirty = false;
     let view = {x: 34, y: 34, scale: 1};
     let drag = null;
     const pollingJobs = new Set();
@@ -2100,7 +2136,7 @@ def render_story_canvas(project_id: str) -> str:
       const r = data.readiness;
       $("summary").innerHTML = `<span>公共设定 <b>${r.common_done}/${r.common_total}</b></span><span>场景图 <b>${r.posters_done}/${r.nodes_total}</b></span><span>视频 <b>${r.videos_done}/${r.nodes_total}</b></span>`;
     }
-    function renderAll() { renderSummary(); renderSidebar(); renderGraph(); if (selectedId) openDrawer(selectedId, false); }
+    function renderAll(preserveDrawer = false) { renderSummary(); renderSidebar(); renderGraph(); if (selectedId && !preserveDrawer) openDrawer(selectedId, false); }
     function applyView() { $("stage").style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`; }
     function setScale(next, originX, originY) {
       const old = view.scale; next = Math.max(.35, Math.min(1.5, next));
@@ -2119,6 +2155,7 @@ def render_story_canvas(project_id: str) -> str:
     }
     function openDrawer(id, refocus = true) {
       const node = data.nodes.find(item => item.id === id); if (!node) return;
+      drawerDirty = false;
       selectedId = id; if (refocus) focusNode(id);
       $("drawer-title").textContent = node.title; $("drawer-subtitle").textContent = `${node.id} · ${node.duration}s · ${node.mood}`;
       const choices = node.choices.map(choice => `<div class="choice-row"><strong>${esc(choice.text)}</strong><small>→ ${esc(choice.next)} ${choice.condition && Object.keys(choice.condition).length ? `· 条件 ${esc(JSON.stringify(choice.condition))}` : ""}</small></div>`).join("");
@@ -2156,11 +2193,12 @@ def render_story_canvas(project_id: str) -> str:
       };
       $("drawer").classList.add("open"); $("drawer").setAttribute("aria-hidden", "false");
     }
-    function closeDrawer() { $("drawer").classList.remove("open"); $("drawer").setAttribute("aria-hidden", "true"); }
+    function closeDrawer() { drawerDirty = false; $("drawer").classList.remove("open"); $("drawer").setAttribute("aria-hidden", "true"); }
+    function markDrawerDirty() { drawerDirty = true; }
     function showJob(text) { $("job-banner").textContent = text; $("job-banner").classList.add("visible"); }
     async function refreshData() {
       const response = await fetch(`${payloadUrl}?ts=${Date.now()}`, {cache:"no-store"});
-      const result = await response.json(); if (!response.ok) throw new Error(result.error || "画布刷新失败"); data = result; renderAll();
+      const result = await response.json(); if (!response.ok) throw new Error(result.error || "画布刷新失败"); data = result; renderAll(drawerDirty);
     }
     async function saveNodeConfiguration(nodeId, quiet = false) {
       const imagePrompt = $("image-prompt").value.trim();
@@ -2171,6 +2209,7 @@ def render_story_canvas(project_id: str) -> str:
       const result = await response.json();
       if (!response.ok) { showJob(result.error || "节点设置保存失败"); return false; }
       data.nodes = data.nodes.map(node => node.id === nodeId ? result : node);
+      drawerDirty = false;
       renderAll();
       if (!quiet) showJob("节点设置已保存");
       return true;
@@ -2208,6 +2247,8 @@ def render_story_canvas(project_id: str) -> str:
       window.location.href = `/?play=1&project=${encodeURIComponent(projectId)}`;
     }
     document.querySelectorAll("[data-action]").forEach(btn => btn.onclick = () => runAction(btn.dataset.action));
+    $("drawer-body").addEventListener("input", markDrawerDirty);
+    $("drawer-body").addEventListener("change", markDrawerDirty);
     $("refresh").onclick = () => refreshData().catch(error => showJob(error.message));
     $("play").onclick = openPlayer; $("close").onclick = closeDrawer;
     $("zoom-in").onclick = () => setScale(view.scale + .1, $("viewport").clientWidth / 2, $("viewport").clientHeight / 2);

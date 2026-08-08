@@ -326,11 +326,17 @@ class InteractiveGameFactoryTest(unittest.TestCase):
             )
 
     def test_background_job_persists_progress_until_generation_finishes(self):
+        from film import interactive_story_canvas as canvas
+
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             with patch.object(ws, "PROJECTS_ROOT", root), patch.dict(
                 os.environ,
                 {"VIBEFILMING_CODEX_MODE": "mock"},
+            ), patch.object(
+                canvas,
+                "start_asset_job",
+                return_value={"job_id": "asset-background", "status": "queued"},
             ):
                 job = interactive_runtime._start_game_job(
                     "互动短剧：雨夜医院",
