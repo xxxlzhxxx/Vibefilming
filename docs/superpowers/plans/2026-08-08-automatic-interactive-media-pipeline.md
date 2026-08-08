@@ -83,7 +83,7 @@ Expected: PASS.
 - Produces: pipeline result with ordered `stages.common`, `stages.posters`, and `stages.videos` summaries.
 - Produces: persisted job progress containing stage state and item counts.
 
-- [ ] **Step 1: Write failing pipeline behavior tests**
+- [x] **Step 1: Write failing pipeline behavior tests**
 
 Add tests proving common assets run before posters and videos, a failed poster blocks only its video while later nodes continue, retries skip valid files, and an already-running pipeline is reused rather than duplicated.
 
@@ -101,17 +101,17 @@ self.assertLess(events.index("poster"), events.index("video"))
 self.assertEqual(["common", "posters", "videos"], list(result["stages"]))
 ```
 
-- [ ] **Step 2: Run the focused tests and verify RED**
+- [x] **Step 2: Run the focused tests and verify RED**
 
 Run: `.venv/bin/python -m unittest -v smoke_tests.test_25_interactive_story_canvas.InteractiveStoryCanvasTest.test_auto_pipeline_runs_in_dependency_order smoke_tests.test_25_interactive_story_canvas.InteractiveStoryCanvasTest.test_auto_pipeline_continues_after_item_failure smoke_tests.test_25_interactive_story_canvas.InteractiveStoryCanvasTest.test_auto_pipeline_start_is_idempotent`
 
 Expected: FAIL because `auto_pipeline` is unknown.
 
-- [ ] **Step 3: Implement the pipeline orchestrator**
+- [x] **Step 3: Implement the pipeline orchestrator**
 
 Compose the existing `common`, `batch_images`, and `batch_videos` operations under one job. Translate child progress into total progress, persist stage summaries, skip valid completed media, and preserve submission-unknown safety. Update overlap scope so a pipeline conflicts with any manual generation in the same project while an identical active pipeline returns the existing job.
 
-- [ ] **Step 4: Run focused pipeline and recovery tests**
+- [x] **Step 4: Run focused pipeline and recovery tests**
 
 Run the three new tests plus interrupted-video, submission-unknown, overlapping-job, and restart reconciliation tests from `test_25_interactive_story_canvas`.
 

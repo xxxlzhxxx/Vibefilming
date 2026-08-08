@@ -1556,6 +1556,142 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
                     reference_assets=[],
                 )
 
+    def test_auto_pipeline_runs_in_dependency_order(self):
+        from film import interactive_story_canvas as canvas
+
+        events = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            stage = "common" if "interactive_common" in str(save_path) else "poster"
+            events.append(stage)
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def fake_submit(prompt, **kwargs):
+            events.append("video")
+            return {"task_id": f"video-{events.count('video')}"}
+
+        def fake_wait(task_id, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            result = canvas.run_asset_action(
+                project_dir,
+                "auto_pipeline",
+                image_generator=fake_image,
+                video_submitter=fake_submit,
+                video_waiter=fake_wait,
+            )
+
+        self.assertEqual(["common", "posters", "videos"], list(result["stages"]))
+        self.assertLess(max(i for i, event in enumerate(events) if event == "common"), events.index("poster"))
+        self.assertLess(max(i for i, event in enumerate(events) if event == "poster"), events.index("video"))
+        self.assertEqual("succeeded", result["status"])
+
+    def test_auto_pipeline_continues_after_item_failure(self):
+        from film import interactive_story_canvas as canvas
+
+        submitted = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            if "left_path" in str(save_path):
+                raise RuntimeError("left poster failed")
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def fake_submit(prompt, **kwargs):
+            task_id = f"video-{len(submitted) + 1}"
+            submitted.append(task_id)
+            return {"task_id": task_id}
+
+        def fake_wait(task_id, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            result = canvas.run_asset_action(
+                project_dir,
+                "auto_pipeline",
+                image_generator=fake_image,
+                video_submitter=fake_submit,
+                video_waiter=fake_wait,
+            )
+            assets = canvas.ensure_asset_manifest(project_dir)
+
+        self.assertIn("left_path", result["stages"]["posters"]["failed"])
+        self.assertIn("left_path", result["stages"]["videos"]["skipped"])
+        self.assertEqual("failed", assets["nodes"]["left_path"]["status"])
+        self.assertEqual(len(assets["nodes"]) - 1, len(submitted))
+        self.assertEqual("partial", result["status"])
+
+    def test_auto_pipeline_start_is_idempotent(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_project(root)
+            canvas._RUNNING_JOBS.clear()
+            try:
+                with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                    threading.Thread,
+                    "start",
+                    lambda self: None,
+                ):
+                    first = canvas.start_asset_job("canvas_project", "auto_pipeline")
+                    second = canvas.start_asset_job("canvas_project", "auto_pipeline")
+                    with self.assertRaisesRegex(RuntimeError, "already running"):
+                        canvas.start_asset_job("canvas_project", "node_image", node_id="opening")
+            finally:
+                canvas._RUNNING_JOBS.clear()
+
+        self.assertEqual(first["job_id"], second["job_id"])
+        self.assertEqual("queued", second["status"])
+
+    def test_completed_auto_pipeline_returns_succeeded_noop(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        def fake_image(prompt, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        def fake_submit(prompt, **kwargs):
+            return {"task_id": "complete-task"}
+
+        def fake_wait(task_id, save_path, **kwargs):
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-mp4")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            canvas.run_asset_action(
+                project_dir,
+                "auto_pipeline",
+                image_generator=fake_image,
+                video_submitter=fake_submit,
+                video_waiter=fake_wait,
+            )
+            with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                threading.Thread,
+                "start",
+                side_effect=AssertionError("no-op must not start a worker"),
+            ):
+                job = canvas.start_asset_job("canvas_project", "auto_pipeline")
+
+        self.assertEqual("succeeded", job["status"])
+        self.assertTrue(job["result"]["no_op"])
+
     def test_runtime_updates_node_configuration(self):
         from http.server import ThreadingHTTPServer
         from film import interactive_runtime

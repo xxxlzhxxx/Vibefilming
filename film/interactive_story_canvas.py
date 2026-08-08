@@ -23,6 +23,7 @@ from . import workspace as ws
 ASSET_MANIFEST_SCHEMA = "vibefilming.asset_manifest.v1"
 CANVAS_SCHEMA = "vibefilming.interactive_story_canvas.v1"
 ASSET_ACTIONS = {
+    "auto_pipeline",
     "common",
     "node_image",
     "node_video",
@@ -590,6 +591,23 @@ def update_node_configuration(
         return dict(node)
 
 
+def _asset_pipeline_complete(project_dir: Path, assets: dict[str, Any]) -> bool:
+    common = assets.get("common_assets") if isinstance(assets.get("common_assets"), dict) else {}
+    nodes = assets.get("nodes") if isinstance(assets.get("nodes"), dict) else {}
+    return bool(common) and bool(nodes) and all(
+        isinstance(item, dict)
+        and item.get("status") == "done"
+        and _asset_file(project_dir, item.get("image")) is not None
+        for item in common.values()
+    ) and all(
+        isinstance(item, dict)
+        and item.get("status") == "done"
+        and _asset_file(project_dir, item.get("poster")) is not None
+        and _asset_file(project_dir, item.get("video")) is not None
+        for item in nodes.values()
+    )
+
+
 def _safe_name(value: str) -> str:
     raw = str(value)
     text = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", raw).strip("_") or "asset"
@@ -982,6 +1000,90 @@ def run_asset_action(
     video_submitter = video_submitter or film_sdk.submit_video_task
     video_waiter = video_waiter or film_sdk.wait_video_task
     assets = ensure_asset_manifest(project_dir)
+
+    if action == "auto_pipeline":
+        stages: dict[str, dict[str, Any]] = {
+            name: {"status": "pending", "completed": [], "failed": {}, "skipped": {}}
+            for name in ("common", "posters", "videos")
+        }
+        stage_actions = (
+            ("common", "common"),
+            ("posters", "batch_images"),
+            ("videos", "batch_videos"),
+        )
+        all_completed: list[str] = []
+        all_failed: dict[str, str] = {}
+        all_skipped: dict[str, str] = {}
+
+        for stage_index, (stage_name, child_action) in enumerate(stage_actions):
+            stages[stage_name]["status"] = "running"
+
+            def child_progress(
+                event: dict[str, Any],
+                index: int = stage_index,
+                name: str = stage_name,
+            ) -> None:
+                if not progress_callback:
+                    return
+                child_percent = max(0, min(100, int(event.get("progress") or 0)))
+                progress_callback({
+                    **event,
+                    "progress": round(100 * (index + child_percent / 100) / len(stage_actions)),
+                    "message": f"{name}: {event.get('message') or '处理中'}",
+                    "stage": name,
+                    "stages": {key: dict(value) for key, value in stages.items()},
+                })
+
+            child = run_asset_action(
+                project_dir,
+                child_action,
+                image_generator=image_generator,
+                video_submitter=video_submitter,
+                video_waiter=video_waiter,
+                progress_callback=child_progress,
+            )
+            dependency_skips = {
+                item_id: reason
+                for item_id, reason in child.get("skipped", {}).items()
+                if "already exists" not in reason and "已有" not in reason
+            }
+            stage_status = "partial" if child.get("failed") or dependency_skips else "succeeded"
+            stages[stage_name] = {
+                "status": stage_status,
+                "completed": list(child.get("completed") or []),
+                "failed": dict(child.get("failed") or {}),
+                "skipped": dict(child.get("skipped") or {}),
+            }
+            all_completed.extend(f"{stage_name}:{item_id}" for item_id in child.get("completed") or [])
+            all_failed.update(
+                {f"{stage_name}:{item_id}": reason for item_id, reason in (child.get("failed") or {}).items()}
+            )
+            all_skipped.update(
+                {f"{stage_name}:{item_id}": reason for item_id, reason in (child.get("skipped") or {}).items()}
+            )
+            if progress_callback:
+                progress_callback({
+                    "progress": round(100 * (stage_index + 1) / len(stage_actions)),
+                    "message": f"{stage_name} 阶段完成",
+                    "current_item": "",
+                    "completed_items": stage_index + 1,
+                    "total_items": len(stage_actions),
+                    "stage": stage_name,
+                    "stages": {key: dict(value) for key, value in stages.items()},
+                })
+
+        status = "partial" if any(stage["status"] == "partial" for stage in stages.values()) else "succeeded"
+        return {
+            "action": action,
+            "node_id": "",
+            "common_asset_id": "",
+            "status": status,
+            "stages": stages,
+            "completed": all_completed,
+            "failed": all_failed,
+            "skipped": all_skipped,
+        }
+
     completed: list[str] = []
     failed: dict[str, str] = {}
     skipped: dict[str, str] = {}
@@ -1168,6 +1270,8 @@ def read_asset_job(project_id: str, job_id: str) -> dict[str, Any]:
 
 
 def _job_scope(action: str, node_id: str | None, common_asset_id: str | None) -> tuple[str, str]:
+    if action == "auto_pipeline":
+        return "project", "*"
     if action == "common":
         return "common", common_asset_id or "*"
     return "node", node_id or "*"
@@ -1185,6 +1289,8 @@ def _jobs_overlap(
         str(existing.get("common_asset_id") or "") or None,
     )
     requested_scope = _job_scope(action, node_id, common_asset_id)
+    if "project" in {existing_scope[0], requested_scope[0]}:
+        return True
     if existing_scope[0] != requested_scope[0]:
         return "common" in {existing_scope[0], requested_scope[0]}
     return (
@@ -1199,6 +1305,14 @@ def _fail_asset_state_for_job(project_id: str, job: dict[str, Any], message: str
     action = str(job.get("action") or "")
     node_id = str(job.get("node_id") or "")
     common_asset_id = str(job.get("common_asset_id") or "")
+    if action == "auto_pipeline":
+        for child_action in ("common", "batch_images", "batch_videos"):
+            _fail_asset_state_for_job(
+                project_id,
+                {**job, "action": child_action, "node_id": "", "common_asset_id": ""},
+                message,
+            )
+        return
     with _MANIFEST_LOCK:
         assets = ensure_asset_manifest(project_dir)
         if action == "common":
@@ -1310,8 +1424,36 @@ def start_asset_job(
             if running.get("status") not in {"queued", "running"}:
                 _RUNNING_JOBS.pop(running_key, None)
                 continue
+            if action == "auto_pipeline" and running.get("action") == "auto_pipeline":
+                return dict(running)
             if _jobs_overlap(running, action, node_id, common_asset_id):
                 raise RuntimeError(f"asset job already running: {running_id}")
+        if action == "auto_pipeline" and _asset_pipeline_complete(project_dir, assets):
+            finished_at = time.time()
+            job = {
+                "schema": "vibefilming.interactive_asset_job.v1",
+                "job_id": uuid.uuid4().hex,
+                "project_id": project_id,
+                "action": action,
+                "node_id": "",
+                "common_asset_id": "",
+                "status": "succeeded",
+                "progress": 100,
+                "message": "全部素材已完成，无需重复生成",
+                "current_item": "",
+                "completed_items": 3,
+                "total_items": 3,
+                "created_at": finished_at,
+                "finished_at": finished_at,
+                "stages": {
+                    name: {"status": "succeeded", "completed": [], "failed": {}, "skipped": {}}
+                    for name in ("common", "posters", "videos")
+                },
+                "result": {"action": action, "status": "succeeded", "no_op": True},
+                "error": "",
+            }
+            _write_job(job)
+            return dict(job)
         job = {
             "schema": "vibefilming.interactive_asset_job.v1",
             "job_id": uuid.uuid4().hex,
@@ -1325,6 +1467,7 @@ def start_asset_job(
             "current_item": "",
             "completed_items": 0,
             "total_items": 0,
+            "stages": {},
             "created_at": time.time(),
             "result": None,
             "error": "",
@@ -1344,6 +1487,8 @@ def start_asset_job(
                     "completed_items": int(event.get("completed_items") or 0),
                     "total_items": int(event.get("total_items") or 0),
                 })
+                if isinstance(event.get("stages"), dict):
+                    job["stages"] = event["stages"]
                 _write_job(job)
 
         try:
