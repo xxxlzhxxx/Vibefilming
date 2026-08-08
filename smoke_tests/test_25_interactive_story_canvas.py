@@ -1486,6 +1486,129 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertLessEqual(len(first), 100)
         self.assertLessEqual(len(second), 100)
 
+    def test_node_configuration_persists_prompts_and_references(self):
+        from film import interactive_story_canvas as canvas
+
+        calls = []
+
+        def fake_image(prompt, save_path, **kwargs):
+            references = kwargs.get("reference_images") or []
+            calls.append({
+                "prompt": prompt,
+                "references": references,
+                "references_exist": all(Path(path).is_file() for path in references),
+            })
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(save_path).write_bytes(b"fake-png")
+            return {"path": str(save_path)}
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            canvas.run_asset_action(project_dir, "common", image_generator=fake_image)
+            updated = canvas.update_node_configuration(
+                project_dir,
+                "opening",
+                image_prompt="EDITED IMAGE PROMPT",
+                video_prompt="EDITED VIDEO PROMPT",
+                reference_assets=[
+                    "character:detective",
+                    "character:detective",
+                    "location:station",
+                ],
+            )
+            canvas.run_asset_action(
+                project_dir,
+                "node_image",
+                node_id="opening",
+                image_generator=fake_image,
+            )
+            persisted = canvas.ensure_asset_manifest(project_dir)["nodes"]["opening"]
+
+        self.assertEqual("EDITED IMAGE PROMPT", updated["image_prompt"])
+        self.assertEqual("EDITED VIDEO PROMPT", persisted["video_prompt"])
+        self.assertEqual(
+            ["character:detective", "location:station"],
+            persisted["reference_assets"],
+        )
+        self.assertEqual("EDITED IMAGE PROMPT", calls[-1]["prompt"])
+        self.assertEqual(2, len(calls[-1]["references"]))
+        self.assertTrue(calls[-1]["references_exist"])
+
+    def test_node_configuration_rejects_unknown_references(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "unknown reference"):
+                canvas.update_node_configuration(
+                    project_dir,
+                    "opening",
+                    image_prompt="EDITED IMAGE PROMPT",
+                    video_prompt="EDITED VIDEO PROMPT",
+                    reference_assets=["prop:missing"],
+                )
+            with self.assertRaisesRegex(ValueError, "unknown story node"):
+                canvas.update_node_configuration(
+                    project_dir,
+                    "missing",
+                    image_prompt="EDITED IMAGE PROMPT",
+                    video_prompt="EDITED VIDEO PROMPT",
+                    reference_assets=[],
+                )
+
+    def test_runtime_updates_node_configuration(self):
+        from http.server import ThreadingHTTPServer
+        from film import interactive_runtime
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_project(root)
+            canvas.ensure_asset_manifest(project_dir)
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                server = ThreadingHTTPServer(("127.0.0.1", 0), interactive_runtime.InteractiveRuntimeHandler)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    connection.request(
+                        "PATCH",
+                        "/api/projects/canvas_project/story-canvas/nodes/opening",
+                        body=json.dumps({
+                            "image_prompt": "PATCHED IMAGE",
+                            "video_prompt": "PATCHED VIDEO",
+                            "reference_assets": ["character:detective"],
+                        }),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    response = connection.getresponse()
+                    payload = json.loads(response.read().decode("utf-8"))
+                    connection.request(
+                        "PATCH",
+                        "/api/projects/canvas_project/story-canvas/nodes/opening",
+                        body=json.dumps({
+                            "image_prompt": "PATCHED IMAGE",
+                            "video_prompt": "PATCHED VIDEO",
+                            "reference_assets": [],
+                            "unexpected": True,
+                        }),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    invalid_response = connection.getresponse()
+                    invalid_payload = json.loads(invalid_response.read().decode("utf-8"))
+                finally:
+                    connection.close()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
+
+        self.assertEqual(200, response.status)
+        self.assertEqual("opening", payload["id"])
+        self.assertEqual("PATCHED IMAGE", payload["asset"]["image_prompt"])
+        self.assertEqual(400, invalid_response.status)
+        self.assertIn("unknown fields", invalid_payload["error"])
+
     def test_runtime_serves_canvas_payload_and_rejects_unknown_node(self):
         from http.server import ThreadingHTTPServer
         from film import interactive_runtime

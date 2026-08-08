@@ -386,6 +386,12 @@ def _ensure_asset_manifest_unlocked(project_dir: Path) -> dict[str, Any]:
                 unresolved.append(str(ref))
         if "style:visual_style" in common_ids and "style:visual_style" not in selected:
             selected.append("style:visual_style")
+        previous_selected = previous.get("reference_assets")
+        if (
+            isinstance(previous_selected, list)
+            and all(isinstance(item, str) and item in normalized_common for item in previous_selected)
+        ):
+            selected = list(dict.fromkeys(previous_selected))
         image_prompt, video_prompt = _node_prompts(node_id, node, bible)
         normalized_nodes[node_id] = {
             **previous,
@@ -547,6 +553,43 @@ def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> di
     }
 
 
+def update_node_configuration(
+    project_dir: Path,
+    node_id: str,
+    *,
+    image_prompt: str,
+    video_prompt: str,
+    reference_assets: list[str],
+) -> dict[str, Any]:
+    project_dir = Path(project_dir).resolve()
+    if not isinstance(image_prompt, str) or not image_prompt.strip():
+        raise ValueError("image_prompt must be a non-empty string")
+    if not isinstance(video_prompt, str) or not video_prompt.strip():
+        raise ValueError("video_prompt must be a non-empty string")
+    if not isinstance(reference_assets, list) or any(
+        not isinstance(asset_id, str) for asset_id in reference_assets
+    ):
+        raise ValueError("reference_assets must be a list of strings")
+    with _MANIFEST_LOCK:
+        assets = ensure_asset_manifest(project_dir)
+        node = (assets.get("nodes") or {}).get(node_id)
+        if not isinstance(node, dict):
+            raise ValueError(f"unknown story node: {node_id}")
+        common = assets.get("common_assets") if isinstance(assets.get("common_assets"), dict) else {}
+        selected = list(dict.fromkeys(asset_id.strip() for asset_id in reference_assets))
+        unknown = [asset_id for asset_id in selected if asset_id not in common]
+        if unknown:
+            raise ValueError("unknown reference assets: " + ", ".join(unknown))
+        node.update({
+            "image_prompt": image_prompt.strip(),
+            "video_prompt": video_prompt.strip(),
+            "reference_assets": selected,
+        })
+        _write_json_atomic(project_dir / "asset_manifest.json", assets)
+        _sync_project_asset_phase(project_dir, assets)
+        return dict(node)
+
+
 def _safe_name(value: str) -> str:
     raw = str(value)
     text = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", raw).strip("_") or "asset"
@@ -568,7 +611,9 @@ def _missing_common_asset_ids(
     node_asset: dict[str, Any],
 ) -> list[str]:
     common = assets.get("common_assets") if isinstance(assets.get("common_assets"), dict) else {}
-    selected = node_asset.get("reference_assets") or list(common.keys())
+    selected = node_asset.get("reference_assets")
+    if not isinstance(selected, list):
+        selected = list(common.keys())
     missing = [f"未定义:{ref}" for ref in node_asset.get("unresolved_references") or []]
     for asset_id in selected:
         item = common.get(asset_id) if isinstance(common.get(asset_id), dict) else {}
@@ -587,7 +632,9 @@ def _selected_common_paths(
     node_asset: dict[str, Any],
 ) -> list[str]:
     common = assets.get("common_assets") if isinstance(assets.get("common_assets"), dict) else {}
-    selected = node_asset.get("reference_assets") or list(common.keys())
+    selected = node_asset.get("reference_assets")
+    if not isinstance(selected, list):
+        selected = list(common.keys())
     paths: list[str] = []
     missing = _missing_common_asset_ids(project_dir, assets, node_asset)
     if missing:

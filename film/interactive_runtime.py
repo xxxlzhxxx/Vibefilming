@@ -984,6 +984,7 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 500)
             return
+
         if route == "/api/games/open":
             try:
                 payload = self._read_json()
@@ -1014,6 +1015,47 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 500)
             return
+        self._send_json({"error": "Not found"}, 404)
+
+    def do_PATCH(self):
+        route = urlsplit(self.path).path
+        if route.startswith("/api/projects/"):
+            parts = route[len("/api/projects/"):].split("/")
+            if len(parts) == 4 and parts[1:3] == ["story-canvas", "nodes"]:
+                try:
+                    from . import interactive_story_canvas
+                    from . import workspace as ws
+
+                    payload = self._read_json()
+                    allowed = {"image_prompt", "video_prompt", "reference_assets"}
+                    unknown = sorted(set(payload) - allowed)
+                    if unknown:
+                        raise ValueError("unknown fields: " + ", ".join(unknown))
+                    missing = sorted(allowed - set(payload))
+                    if missing:
+                        raise ValueError("missing fields: " + ", ".join(missing))
+                    project_id = unquote(parts[0])
+                    node_id = unquote(parts[3])
+                    interactive_story_canvas.update_node_configuration(
+                        ws.project_dir(project_id),
+                        node_id,
+                        image_prompt=payload["image_prompt"],
+                        video_prompt=payload["video_prompt"],
+                        reference_assets=payload["reference_assets"],
+                    )
+                    refreshed = interactive_story_canvas.build_canvas_payload(
+                        ws.project_dir(project_id),
+                        project_id=project_id,
+                    )
+                    node = next(item for item in refreshed["nodes"] if item["id"] == node_id)
+                    self._send_json(node)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, 404)
+                except (ValueError, KeyError, StopIteration) as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
         self._send_json({"error": "Not found"}, 404)
 
     def log_message(self, *args, **kwargs):
