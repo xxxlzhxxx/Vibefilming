@@ -127,6 +127,82 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         common_kinds = {item["kind"] for item in payload["common_assets"]}
         self.assertEqual({"character", "location", "prop", "style"}, common_kinds)
 
+    def test_node_asset_display_states(self):
+        from film import interactive_story_canvas as canvas
+
+        cases = (
+            ({}, ("waiting", "等待生成", False, "")),
+            (
+                {"status": "image_running", "image_job": {"status": "running"}},
+                ("image_running", "场景图生成中", True, ""),
+            ),
+            (
+                {"status": "image_ready", "poster": "shots/opening.png"},
+                ("awaiting_video", "等待生成视频", False, ""),
+            ),
+            (
+                {
+                    "status": "video_running",
+                    "poster": "shots/opening.png",
+                    "video_job": {"status": "running"},
+                },
+                ("video_running", "视频生成中", True, ""),
+            ),
+            (
+                {"status": "failed", "error": "image failed"},
+                ("failed", "生成失败", False, "node_image"),
+            ),
+            (
+                {
+                    "status": "failed",
+                    "poster": "shots/opening.png",
+                    "video_job": {"status": "failed"},
+                },
+                ("failed", "生成失败", False, "node_video"),
+            ),
+            (
+                {
+                    "status": "video_running",
+                    "poster": "shots/opening.png",
+                    "video_job": {"status": "submission_unknown"},
+                },
+                ("submission_unknown", "待核对提交", False, ""),
+            ),
+            (
+                {
+                    "status": "done",
+                    "poster": "shots/opening.png",
+                    "video": "videos/opening.mp4",
+                    "video_job": {"status": "done"},
+                },
+                ("done", "已完成", False, ""),
+            ),
+        )
+
+        for asset, expected in cases:
+            with self.subTest(asset=asset):
+                state = canvas._node_asset_display_state(asset)
+                self.assertEqual(expected, tuple(state[key] for key in ("key", "label", "busy", "retry_action")))
+
+    def test_canvas_payload_projects_asset_display_states(self):
+        from film import interactive_story_canvas as canvas
+
+        with TemporaryDirectory() as tmp:
+            project_dir = self._write_project(Path(tmp))
+            assets_path = project_dir / "asset_manifest.json"
+            assets = json.loads(assets_path.read_text(encoding="utf-8"))
+            assets["nodes"]["opening"].update(
+                status="video_running",
+                video_job={"status": "running"},
+            )
+            assets_path.write_text(json.dumps(assets, ensure_ascii=False), encoding="utf-8")
+            payload = canvas.build_canvas_payload(project_dir, project_id="canvas_project")
+
+        opening = next(node for node in payload["nodes"] if node["id"] == "opening")
+        self.assertEqual("video_running", opening["asset"]["display_state"]["key"])
+        self.assertTrue(opening["asset"]["display_state"]["busy"])
+        self.assertTrue(all("display_state" in item for item in payload["common_assets"]))
+
     def test_canvas_payload_exposes_live_asset_jobs_after_refresh(self):
         from film import interactive_story_canvas as canvas
         from film import workspace as ws

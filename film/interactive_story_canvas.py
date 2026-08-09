@@ -475,6 +475,43 @@ def _active_asset_jobs(project_dir: Path, project_id: str) -> list[dict[str, Any
     return sorted(active, key=lambda item: float(item.get("created_at") or 0))
 
 
+def _node_asset_display_state(asset: dict[str, Any]) -> dict[str, Any]:
+    image_job = asset.get("image_job") if isinstance(asset.get("image_job"), dict) else {}
+    video_job = asset.get("video_job") if isinstance(asset.get("video_job"), dict) else {}
+    status = str(asset.get("status") or "pending")
+    image_status = str(image_job.get("status") or "")
+    video_status = str(video_job.get("status") or "")
+    active = {"queued", "running", "submitting"}
+
+    if video_status == "submission_unknown":
+        return {"key": "submission_unknown", "label": "待核对提交", "busy": False, "retry_action": ""}
+    if status == "failed" or image_status == "failed" or video_status == "failed":
+        retry_action = "node_video" if asset.get("poster") else "node_image"
+        return {"key": "failed", "label": "生成失败", "busy": False, "retry_action": retry_action}
+    if video_status in {"blocked", "interrupted"}:
+        return {"key": "failed", "label": "视频待继续", "busy": False, "retry_action": "node_video"}
+    if status == "video_running" or video_status in active:
+        return {"key": "video_running", "label": "视频生成中", "busy": True, "retry_action": ""}
+    if status == "image_running" or image_status in active:
+        return {"key": "image_running", "label": "场景图生成中", "busy": True, "retry_action": ""}
+    if asset.get("video") and status == "done":
+        return {"key": "done", "label": "已完成", "busy": False, "retry_action": ""}
+    if asset.get("poster"):
+        return {"key": "awaiting_video", "label": "等待生成视频", "busy": False, "retry_action": ""}
+    return {"key": "waiting", "label": "等待生成", "busy": False, "retry_action": ""}
+
+
+def _common_asset_display_state(asset: dict[str, Any]) -> dict[str, Any]:
+    status = str(asset.get("status") or "pending")
+    if status in {"queued", "running", "submitting"}:
+        return {"key": "running", "label": "生成中", "busy": True, "retry_action": ""}
+    if status == "failed":
+        return {"key": "failed", "label": "生成失败", "busy": False, "retry_action": "common"}
+    if status == "done" and asset.get("image"):
+        return {"key": "done", "label": "已完成", "busy": False, "retry_action": ""}
+    return {"key": "waiting", "label": "等待生成", "busy": False, "retry_action": "common"}
+
+
 def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> dict[str, Any]:
     project_dir = Path(project_dir).resolve()
     manifest = _read_json(project_dir / "manifest.json")
@@ -493,6 +530,7 @@ def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> di
         asset["missing_reference_assets"] = _missing_common_asset_ids(project_dir, assets, asset)
         asset["poster_url"] = _project_media_url(project_id, project_dir, asset.get("poster"))
         asset["video_url"] = _project_media_url(project_id, project_dir, asset.get("video"))
+        asset["display_state"] = _node_asset_display_state(asset)
         projected_nodes.append({
             "id": node_id,
             "depth": depths[node_id],
@@ -523,6 +561,7 @@ def build_canvas_payload(project_dir: Path, project_id: str | None = None) -> di
     for item in (assets.get("common_assets") or {}).values():
         projected = dict(item)
         projected["image_url"] = _project_media_url(project_id, project_dir, projected.get("image"))
+        projected["display_state"] = _common_asset_display_state(projected)
         common_assets.append(projected)
     node_assets = list((assets.get("nodes") or {}).values())
     public_ready = bool(common_assets) and all(item.get("image") for item in common_assets)
