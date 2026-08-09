@@ -99,7 +99,7 @@ Add the stage label at the top of the drawer body. Keep full errors and existing
 
 Run the command from Step 2. Expected: PASS.
 
-- [ ] **Step 7: Commit Task 2**
+- [x] **Step 7: Commit Task 2**
 
 ```bash
 git add film/interactive_story_canvas.py smoke_tests/test_25_interactive_story_canvas.py
@@ -117,7 +117,7 @@ git commit -m "feat: show node material generation progress"
 - Consumes: completed Task 1 and Task 2 behavior.
 - Produces: verified service and browser state.
 
-- [ ] **Step 1: Run complete automated verification**
+- [x] **Step 1: Run complete automated verification**
 
 ```bash
 .venv/bin/python -m unittest discover -s smoke_tests -p 'test_*.py'
@@ -128,15 +128,15 @@ git diff --check
 
 Expected: all tests pass and all commands exit 0.
 
-- [ ] **Step 2: Restart the local service**
+- [x] **Step 2: Restart the local service**
 
 Restart `com.codex.vibefilming8790` with `/Users/bytedance/.codex/llm/ark.env` loaded, then verify home, canvas API, and a generated story canvas return HTTP 200.
 
-- [ ] **Step 3: Verify desktop and mobile UI**
+- [x] **Step 3: Verify desktop and mobile UI**
 
 Use an existing generated project and inspect waiting, generating, failed, and completed node states where available. Verify fixed card dimensions, readable overlays, visible spinner, direct retry, drawer stage text, and no control overlap at desktop and 390x844 mobile widths.
 
-- [ ] **Step 4: Record completion and commit**
+- [x] **Step 4: Record completion and commit**
 
 Mark all plan checkboxes complete, stage this plan, and commit with:
 
