@@ -50,7 +50,7 @@ Add helpers with explicit priority: unresolved submission, failed stage, active 
 
 Run the command from Step 2. Expected: PASS.
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
 git add film/interactive_story_canvas.py smoke_tests/test_25_interactive_story_canvas.py
@@ -69,11 +69,11 @@ git commit -m "feat: project node generation states"
 - Consumes: `asset.display_state` from Task 1 and existing `runAction(action, nodeId, commonAssetId)`.
 - Produces: `assetStateOverlay(asset)`, `setOptimisticAssetState(action, nodeId, commonAssetId)`, loading/retry markup, and spinner CSS.
 
-- [ ] **Step 1: Write failing rendered-HTML tests**
+- [x] **Step 1: Write failing rendered-HTML tests**
 
 Assert the rendered canvas contains `@keyframes spin`, `prefers-reduced-motion`, `asset-state-overlay`, `asset-state-spinner`, `data-node-retry`, Chinese stage labels, `setOptimisticAssetState`, and the drawer stage status. Assert the JavaScript binds retry buttons and calls `event.stopPropagation()`.
 
-- [ ] **Step 2: Run rendered-canvas tests and verify RED**
+- [x] **Step 2: Run rendered-canvas tests and verify RED**
 
 Run:
 
@@ -83,19 +83,19 @@ Run:
 
 Expected: FAIL because loading overlays, retry controls, and optimistic state updates are absent.
 
-- [ ] **Step 3: Implement stable loading overlays**
+- [x] **Step 3: Implement stable loading overlays**
 
 Add a CSS spinner and bottom status overlay inside the existing fixed media area. Busy states show spinner plus stage text; waiting states show stage text; failed states show a retry button; completed states render no overlay. Add reduced-motion CSS that disables rotation.
 
-- [ ] **Step 4: Implement retry and optimistic state changes**
+- [x] **Step 4: Implement retry and optimistic state changes**
 
 Bind `[data-node-retry]` to the projected `retry_action`, stop card click propagation, and submit through `runAction`. After a successful POST, immediately set the target node/common asset to its running display state and rerender without overwriting dirty drawer fields. Keep `node_video_resubmit` behind the existing confirmation flow.
 
-- [ ] **Step 5: Show the same stage in the drawer**
+- [x] **Step 5: Show the same stage in the drawer**
 
 Add the stage label at the top of the drawer body. Keep full errors and existing image/video commands in the drawer; use the projected retry stage to make the relevant command label explicit.
 
-- [ ] **Step 6: Run focused tests and verify GREEN**
+- [x] **Step 6: Run focused tests and verify GREEN**
 
 Run the command from Step 2. Expected: PASS.
 

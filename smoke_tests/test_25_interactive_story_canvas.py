@@ -1320,6 +1320,32 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertIn('method:"PATCH"', html)
         self.assertIn("核对后重新提交", html)
 
+    def test_canvas_renders_node_generation_feedback(self):
+        from film import interactive_story_canvas as canvas
+        from film import workspace as ws
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_project(root)
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                html = canvas.render_story_canvas("canvas_project")
+
+        for marker in (
+            "@keyframes spin",
+            "prefers-reduced-motion",
+            "asset-state-overlay",
+            "asset-state-spinner",
+            "data-node-retry",
+            "drawer-stage-status",
+            "场景图生成中",
+            "视频生成中",
+            "setOptimisticAssetState",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, html)
+        self.assertIn("event.stopPropagation()", html)
+        self.assertIn('runAction(btn.dataset.retryAction, btn.dataset.nodeRetry)', html)
+
     def test_film_sdk_prefers_ark_environment_model_aliases(self):
         from film import film_sdk
 

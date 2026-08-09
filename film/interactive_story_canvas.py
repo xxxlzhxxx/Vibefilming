@@ -1974,6 +1974,7 @@ def render_story_canvas(project_id: str) -> str:
     .asset-meta strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
     .asset-meta span { color: var(--muted); font-size: 10px; }
     .mini-action { width: 28px; height: 28px; border: 1px solid var(--line); border-radius: 4px; background: #fff; font-weight: 800; }
+    .asset-row-spinner { width: 28px; height: 28px; display: grid; place-items: center; }
     .outline { display: grid; gap: 2px; }
     .outline button { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 6px; align-items: center; width: 100%; min-height: 31px; border: 0; background: transparent; border-radius: 4px; text-align: left; color: var(--text); font-size: 11px; }
     .outline button:hover, .outline button.active { background: #eef6f8; }
@@ -1991,8 +1992,15 @@ def render_story_canvas(project_id: str) -> str:
     .node-head .node-index { color: var(--muted); }
     .node-head .status { margin-left: auto; }
     .node-media { position: relative; overflow: hidden; background: #edf0f2; }
-    .node-media img { width: 100%; height: 100%; display: block; object-fit: cover; }
+    .node-media img, .node-media video { width: 100%; height: 100%; display: block; object-fit: cover; }
     .placeholder { width: 100%; height: 100%; display: grid; place-items: center; color: #9aa1a8; font-size: 11px; }
+    .asset-state-overlay { position: absolute; left: 8px; right: 8px; bottom: 8px; min-height: 30px; display: flex; align-items: center; justify-content: center; gap: 7px; padding: 5px 8px; border: 1px solid rgba(255,255,255,.3); border-radius: 5px; background: rgba(28,33,37,.78); color: #fff; font-size: 10px; font-weight: 700; }
+    .asset-state-overlay.waiting:not(.has-preview), .asset-state-overlay.image_running:not(.has-preview) { inset: 0; border: 0; border-radius: 0; background: rgba(238,241,243,.92); color: #626a72; }
+    .asset-state-overlay.failed { background: rgba(137,38,38,.9); }
+    .asset-state-overlay.submission_unknown { background: rgba(122,82,8,.91); }
+    .asset-state-spinner { width: 14px; height: 14px; flex: 0 0 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+    .asset-state-retry { min-height: 23px; margin-left: auto; padding: 0 7px; border: 1px solid rgba(255,255,255,.65); border-radius: 4px; background: transparent; color: #fff; font-size: 9px; font-weight: 750; }
+    .asset-state-retry:disabled { cursor: not-allowed; opacity: .55; }
     .node-body { padding: 8px 9px; min-width: 0; }
     .node-body p { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.4; max-height: 29px; overflow: hidden; }
     .node-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; font-size: 10px; color: var(--muted); }
@@ -2017,6 +2025,9 @@ def render_story_canvas(project_id: str) -> str:
     .close { width: 32px; height: 32px; border: 0; background: transparent; font-size: 21px; }
     .drawer-body { overflow: auto; padding: 14px; }
     .drawer-media { width: 100%; aspect-ratio: 16/9; display: block; object-fit: cover; border: 1px solid var(--line); border-radius: 6px; background: #eef1f3; }
+    .drawer-stage-status { min-height: 34px; display: flex; align-items: center; gap: 8px; margin-bottom: 10px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface-soft); color: var(--muted); font-size: 11px; font-weight: 700; }
+    .drawer-stage-status.failed { border-color: #e3b7b7; color: var(--red); background: #fff7f7; }
+    .drawer-stage-status.submission_unknown { border-color: #dfc88f; color: var(--yellow); background: #fffaf0; }
     .drawer-section { padding: 13px 0; border-bottom: 1px solid var(--line); }
     .drawer-section h3 { margin: 0 0 8px; font-size: 11px; }
     .drawer-section p { margin: 0; color: #4f555b; font-size: 11px; line-height: 1.55; white-space: pre-wrap; }
@@ -2032,6 +2043,10 @@ def render_story_canvas(project_id: str) -> str:
     .save-config { width: 100%; margin-top: 10px; }
     .drawer-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
     .error { margin-top: 8px; color: var(--red); font-size: 10px; line-height: 1.45; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) {
+      .asset-state-spinner { animation: none; }
+    }
     @media (max-width: 820px) {
       .summary { display: none; }
       .workspace { grid-template-columns: 1fr; }
@@ -2101,7 +2116,26 @@ def render_story_canvas(project_id: str) -> str:
     function media(item, className) {
       if (item.video_url) return `<video class="${className}" src="${esc(item.video_url)}" controls preload="metadata"></video>`;
       if (item.poster_url || item.image_url) return `<img class="${className}" src="${esc(item.poster_url || item.image_url)}" alt="">`;
-      return `<div class="${className} placeholder">待生成</div>`;
+      return `<div class="${className} placeholder"></div>`;
+    }
+    function displayState(asset) {
+      return asset?.display_state || {key:"waiting", label:"等待生成", busy:false, retry_action:""};
+    }
+    function spinner() {
+      return `<span class="asset-state-spinner" aria-hidden="true"></span>`;
+    }
+    function autoPipelineActive() {
+      return (data.active_jobs || []).some(job => job.action === "auto_pipeline" && ["queued", "running"].includes(job.status));
+    }
+    function assetStateOverlay(asset, nodeId) {
+      const state = displayState(asset);
+      if (state.key === "done") return "";
+      const pipelineActive = autoPipelineActive();
+      const retry = state.key === "failed" && state.retry_action
+        ? `<button class="asset-state-retry" data-node-retry="${esc(nodeId)}" data-retry-action="${esc(state.retry_action)}" ${pipelineActive ? "disabled" : ""} title="${pipelineActive ? "自动生成进行中" : "重试当前素材"}">重试</button>`
+        : "";
+      const previewClass = asset.poster_url || asset.video_url ? "has-preview" : "";
+      return `<div class="asset-state-overlay ${status(state.key)} ${previewClass}">${state.busy ? spinner() : ""}<span>${esc(state.label)}</span>${retry}</div>`;
     }
     function setting(label, value) {
       if (!value || (typeof value === "object" && !Object.keys(value).length)) return "";
@@ -2112,16 +2146,19 @@ def render_story_canvas(project_id: str) -> str:
       const s = data.public_settings || {};
       $("settings").innerHTML = setting("故事梗概", s.logline) + setting("主题", s.theme) + setting("视觉风格", s.visual_style);
       $("common-count").textContent = `${data.readiness.common_done}/${data.readiness.common_total}`;
-      $("common-assets").innerHTML = (data.common_assets || []).map(item => `
+      $("common-assets").innerHTML = (data.common_assets || []).map(item => {
+        const state = displayState(item);
+        return `
         <div class="asset-row">
           ${item.image_url ? `<img class="asset-thumb" src="${esc(item.image_url)}" alt="">` : `<div class="asset-thumb placeholder">${esc(item.kind.slice(0,1).toUpperCase())}</div>`}
-          <div class="asset-meta"><strong>${esc(item.title)}</strong><span class="status ${status(item.status)}">${esc(item.kind)} · ${esc(item.status)}</span></div>
-          <button class="mini-action" data-common="${esc(item.id)}" title="生成或重试" aria-label="生成或重试">↻</button>
-        </div>`).join("");
+          <div class="asset-meta"><strong>${esc(item.title)}</strong><span class="status ${status(state.key)}">${esc(item.kind)} · ${esc(state.label)}</span></div>
+          ${state.busy ? `<span class="asset-row-spinner" title="${esc(state.label)}">${spinner()}</span>` : `<button class="mini-action" data-common="${esc(item.id)}" title="生成或重试" aria-label="生成或重试">↻</button>`}
+        </div>`;
+      }).join("");
       $("node-count").textContent = `${data.nodes.length} 场`;
       $("outline").innerHTML = data.nodes.map((node, index) => `
         <button data-goto="${esc(node.id)}" class="${node.id === selectedId ? "active" : ""}">
-          <span class="index">${index + 1}</span><span class="name">${esc(node.title)}</span><span class="status ${status(node.asset.status)}"></span>
+          <span class="index">${index + 1}</span><span class="name">${esc(node.title)}</span><span class="status ${status(displayState(node.asset).key)}" title="${esc(displayState(node.asset).label)}"></span>
         </button>`).join("");
       document.querySelectorAll("[data-common]").forEach(btn => btn.onclick = () => runAction("common", "", btn.dataset.common));
       document.querySelectorAll("[data-goto]").forEach(btn => btn.onclick = () => focusNode(btn.dataset.goto));
@@ -2148,13 +2185,21 @@ def render_story_canvas(project_id: str) -> str:
       $("stage").style.height = `${size.height}px`;
       $("nodes").innerHTML = data.nodes.map((node, index) => {
         const p = positions.get(node.id);
+        const state = displayState(node.asset);
         return `<article class="story-node ${node.id === selectedId ? "active" : ""}" data-node="${esc(node.id)}" style="left:${p.x}px;top:${p.y}px">
-          <div class="node-head"><span class="node-index">${index + 1}</span><strong>${esc(node.title)}</strong><span class="status ${status(node.asset.status)}">${esc(node.asset.status)}</span></div>
-          <div class="node-media">${media(node.asset, "")}</div>
+          <div class="node-head"><span class="node-index">${index + 1}</span><strong>${esc(node.title)}</strong><span class="status ${status(state.key)}">${esc(state.label)}</span></div>
+          <div class="node-media">${media(node.asset, "")}${assetStateOverlay(node.asset, node.id)}</div>
           <div class="node-body"><p>${esc(node.subtitle)}</p><div class="node-foot"><span>${esc(node.duration)}s · ${esc(node.mood)}</span><span>${node.ending ? "结局" : `${node.choices.length} 选择`}</span></div></div>
         </article>`;
       }).join("");
-      document.querySelectorAll("[data-node]").forEach(card => card.onclick = event => { event.stopPropagation(); openDrawer(card.dataset.node); });
+      document.querySelectorAll("[data-node-retry]").forEach(btn => btn.onclick = event => {
+        event.stopPropagation();
+        runAction(btn.dataset.retryAction, btn.dataset.nodeRetry);
+      });
+      document.querySelectorAll("[data-node]").forEach(card => card.onclick = event => {
+        if (event.target.closest("[data-node-retry]")) return;
+        event.stopPropagation(); openDrawer(card.dataset.node);
+      });
       drawEdges(size);
       applyView();
     }
@@ -2197,6 +2242,8 @@ def render_story_canvas(project_id: str) -> str:
       drawerDirty = false;
       selectedId = id; if (refocus) focusNode(id);
       $("drawer-title").textContent = node.title; $("drawer-subtitle").textContent = `${node.id} · ${node.duration}s · ${node.mood}`;
+      const state = displayState(node.asset);
+      const generationBusy = state.busy || autoPipelineActive();
       const choices = node.choices.map(choice => `<div class="choice-row"><strong>${esc(choice.text)}</strong><small>→ ${esc(choice.next)} ${choice.condition && Object.keys(choice.condition).length ? `· 条件 ${esc(JSON.stringify(choice.condition))}` : ""}</small></div>`).join("");
       const missingRefs = node.asset.missing_reference_assets || [];
       const referenceError = missingRefs.length ? `请先生成公共设定素材：${missingRefs.join("、")}` : "";
@@ -2216,12 +2263,13 @@ def render_story_canvas(project_id: str) -> str:
           <label class="reference-option"><input type="checkbox" data-node-reference value="${esc(item.id)}" ${selectedReferences.has(item.id) ? "checked" : ""}><span>${esc(item.title)}</span><small class="status ${status(item.status)}">${esc(item.status)}</small></label>`).join("")}</fieldset>`;
       }).join("");
       $("drawer-body").innerHTML = `
+        <div class="drawer-stage-status ${status(state.key)}">${state.busy ? spinner() : ""}<span>${esc(state.label)}</span></div>
         ${media(node.asset, "drawer-media")}
         <section class="drawer-section"><h3>场景内容</h3><p>${esc(node.subtitle)}${node.dialogue ? `\n\n${esc(node.dialogue)}` : ""}</p></section>
         <section class="drawer-section"><h3>${node.ending ? "结局" : "选择分支"}</h3>${choices || `<p>${esc(typeof node.ending === "string" ? node.ending : JSON.stringify(node.ending || {}))}</p>`}</section>
         <section class="drawer-section"><h3>参考素材</h3><div class="reference-groups">${referenceGroups}</div></section>
         <section class="drawer-section"><h3>场景图 Prompt</h3><textarea class="prompt" id="image-prompt">${esc(node.asset.image_prompt)}</textarea></section>
-        <section class="drawer-section"><h3>视频 Prompt</h3><textarea class="prompt" id="video-prompt">${esc(node.asset.video_prompt)}</textarea><button class="command save-config" id="save-node-config">保存设置</button><div class="drawer-actions"><button class="command" id="node-image" ${missingRefs.length ? "disabled" : ""}>${node.asset.poster ? "重新生成场景图" : "生成场景图"}</button><button class="command primary" id="node-video" ${node.asset.poster ? "" : "disabled"}>${videoLabel}</button></div>${referenceError ? `<div class="error">${esc(referenceError)}</div>` : ""}${node.asset.error ? `<div class="error">${esc(node.asset.error)}</div>` : ""}</section>`;
+        <section class="drawer-section"><h3>视频 Prompt</h3><textarea class="prompt" id="video-prompt">${esc(node.asset.video_prompt)}</textarea><button class="command save-config" id="save-node-config">保存设置</button><div class="drawer-actions"><button class="command" id="node-image" ${missingRefs.length || generationBusy ? "disabled" : ""}>${state.key === "failed" && state.retry_action === "node_image" ? "重试场景图" : node.asset.poster ? "重新生成场景图" : "生成场景图"}</button><button class="command primary" id="node-video" ${node.asset.poster && !generationBusy ? "" : "disabled"}>${state.key === "failed" && state.retry_action === "node_video" ? "重试视频" : videoLabel}</button></div>${referenceError ? `<div class="error">${esc(referenceError)}</div>` : ""}${node.asset.error ? `<div class="error">${esc(node.asset.error)}</div>` : ""}</section>`;
       $("save-node-config").onclick = () => saveNodeConfiguration(node.id);
       $("node-image").onclick = async () => {
         if (await saveNodeConfiguration(node.id, true)) runAction("node_image", node.id);
@@ -2253,11 +2301,44 @@ def render_story_canvas(project_id: str) -> str:
       if (!quiet) showJob("节点设置已保存");
       return true;
     }
+    function setOptimisticAssetState(action, nodeId = "", commonAssetId = "", job = null) {
+      if (action === "auto_pipeline" && job) {
+        data.active_jobs = [...(data.active_jobs || []).filter(item => item.job_id !== job.job_id), job];
+      }
+      if (action === "common" && commonAssetId) {
+        data.common_assets = (data.common_assets || []).map(item => item.id === commonAssetId ? {
+          ...item,
+          status: "running",
+          error: "",
+          display_state: {key:"running", label:"生成中", busy:true, retry_action:""},
+        } : item);
+      }
+      if (["node_image", "node_video", "node_video_resubmit"].includes(action) && nodeId) {
+        const isImage = action === "node_image";
+        data.nodes = data.nodes.map(node => node.id === nodeId ? {
+          ...node,
+          asset: {
+            ...node.asset,
+            status: isImage ? "image_running" : "video_running",
+            error: "",
+            display_state: isImage
+              ? {key:"image_running", label:"场景图生成中", busy:true, retry_action:""}
+              : {key:"video_running", label:"视频生成中", busy:true, retry_action:""},
+          },
+        } : node);
+      }
+      renderAll(drawerDirty);
+    }
     async function runAction(action, nodeId = "", commonAssetId = "") {
       showJob("任务正在提交…");
-      const response = await fetch(jobsUrl, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({action, node_id:nodeId, common_asset_id:commonAssetId})});
-      const job = await response.json(); if (!response.ok) { showJob(job.error || "任务提交失败"); return; }
-      pollJob(job.job_id);
+      try {
+        const response = await fetch(jobsUrl, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({action, node_id:nodeId, common_asset_id:commonAssetId})});
+        const job = await response.json(); if (!response.ok) { showJob(job.error || "任务提交失败"); return; }
+        setOptimisticAssetState(action, nodeId, commonAssetId, job);
+        pollJob(job.job_id);
+      } catch (error) {
+        showJob(error.message || "任务提交失败");
+      }
     }
     async function pollJob(jobId) {
       if (pollingJobs.has(jobId)) return;
