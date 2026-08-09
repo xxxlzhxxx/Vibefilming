@@ -1340,6 +1340,8 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
             "场景图生成中",
             "视频生成中",
             "setOptimisticAssetState",
+            "displayState(item).label",
+            ".status.submission_unknown::before",
         ):
             with self.subTest(marker=marker):
                 self.assertIn(marker, html)

@@ -2006,9 +2006,9 @@ def render_story_canvas(project_id: str) -> str:
     .node-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; font-size: 10px; color: var(--muted); }
     .status { display: inline-flex; align-items: center; gap: 4px; font-size: 9px; color: var(--muted); }
     .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #9aa1a8; }
-    .status.done::before, .status.image_ready::before { background: var(--green); }
+    .status.done::before, .status.image_ready::before, .status.awaiting_video::before { background: var(--green); }
     .status.running::before, .status.image_running::before, .status.video_running::before { background: var(--cyan); }
-    .status.interrupted::before { background: var(--yellow); }
+    .status.interrupted::before, .status.submission_unknown::before { background: var(--yellow); }
     .status.failed::before { background: var(--red); }
     .edge { fill: none; stroke: var(--cyan); stroke-width: 1.6; }
     .edge-label { fill: #4f6970; font-size: 10px; paint-order: stroke; stroke: #f7f8f9; stroke-width: 5px; stroke-linejoin: round; }
@@ -2260,7 +2260,7 @@ def render_story_canvas(project_id: str) -> str:
         const items = (data.common_assets || []).filter(item => item.kind === kind);
         if (!items.length) return "";
         return `<fieldset class="reference-group"><legend>${label}</legend>${items.map(item => `
-          <label class="reference-option"><input type="checkbox" data-node-reference value="${esc(item.id)}" ${selectedReferences.has(item.id) ? "checked" : ""}><span>${esc(item.title)}</span><small class="status ${status(item.status)}">${esc(item.status)}</small></label>`).join("")}</fieldset>`;
+          <label class="reference-option"><input type="checkbox" data-node-reference value="${esc(item.id)}" ${selectedReferences.has(item.id) ? "checked" : ""}><span>${esc(item.title)}</span><small class="status ${status(displayState(item).key)}">${esc(displayState(item).label)}</small></label>`).join("")}</fieldset>`;
       }).join("");
       $("drawer-body").innerHTML = `
         <div class="drawer-stage-status ${status(state.key)}">${state.busy ? spinner() : ""}<span>${esc(state.label)}</span></div>
