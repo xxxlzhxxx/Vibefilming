@@ -471,6 +471,17 @@ def render_studio_html() -> str:
       height: 52px; display: flex; align-items: center; justify-content: space-between;
       padding: 0 18px; border-bottom: 1px solid var(--line); background: rgba(12,15,19,.96);
     }
+    .workspace-actions { display: flex; align-items: center; gap: 10px; }
+    .app-mode-switch {
+      display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+      border: 1px solid var(--line); border-radius: 8px; background: rgba(255,255,255,.035);
+    }
+    .app-mode-switch a {
+      min-height: 28px; display: inline-flex; align-items: center; padding: 0 10px;
+      border-radius: 5px; color: var(--muted); text-decoration: none; font-size: 11px; font-weight: 650;
+    }
+    .app-mode-switch a:hover { color: var(--text); background: rgba(255,255,255,.055); }
+    .app-mode-switch a[aria-current="page"] { color: #17120a; background: var(--gold); }
     .project { min-width: 0; display: flex; align-items: center; gap: 10px; }
     .project strong { max-width: 52vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
     .project span { color: var(--muted); font-size: 10px; }
@@ -531,8 +542,13 @@ def render_studio_html() -> str:
     @media (max-width: 440px) {
       .app { grid-template-columns: 1fr; grid-template-rows: 56vh 44vh; }
       .chat { border-right: 0; border-bottom: 1px solid var(--line); }
-      .brand { height: 62px; }
-      .workspace-bar { height: 44px; }
+      .brand { position: relative; height: 100px; align-items: flex-start; padding-top: 14px; }
+      .brand-actions { position: absolute; left: 14px; top: 60px; }
+      .workspace-bar { height: 44px; padding: 0 10px; }
+      .workspace-bar #reload-canvas, .project span { display: none; }
+      .workspace-actions { gap: 0; }
+      .app-mode-switch { position: fixed; top: 11px; right: 10px; z-index: 12; }
+      .app-mode-switch a { min-height: 26px; padding: 0 8px; font-size: 10px; }
       .canvas-shell { inset: 44px 0 0; }
     }
   </style>
@@ -573,7 +589,13 @@ def render_studio_html() -> str:
     <section class="workspace">
       <header class="workspace-bar">
         <div class="project"><strong id="project-name">等待项目</strong><span id="canvas-state">画布将在创建项目后出现</span></div>
-        <button id="reload-canvas" class="btn">刷新画布</button>
+        <div class="workspace-actions">
+          <nav class="app-mode-switch" aria-label="创作模式">
+            <a href="http://127.0.0.1:8764/" aria-current="page">短剧模式</a>
+            <a href="http://127.0.0.1:8790/">互动剧模式</a>
+          </nav>
+          <button id="reload-canvas" class="btn">刷新画布</button>
+        </div>
       </header>
       <div class="canvas-shell">
         <iframe id="canvas" title="VibeFilming Workflow Canvas" hidden></iframe>

@@ -179,6 +179,15 @@ class InteractiveRuntimeTest(unittest.TestCase):
         self.assertIn('/api/projects/${encodeURIComponent(projectId)}/runtime', html)
         self.assertIn("localStorage", html)
 
+    def test_runtime_html_switches_between_short_and_interactive_modes(self):
+        html = interactive_runtime.render_runtime_html()
+
+        self.assertEqual(2, html.count('class="app-mode-switch"'))
+        self.assertEqual(2, html.count('href="http://127.0.0.1:8764/"'))
+        self.assertEqual(2, html.count('href="http://127.0.0.1:8790/"'))
+        self.assertEqual(2, html.count('aria-current="page">互动剧模式</a>'))
+        self.assertIn('>短剧模式</a>', html)
+
     def test_project_runtime_package_does_not_mutate_global_runtime_state(self):
         from film import interactive_game_factory
 

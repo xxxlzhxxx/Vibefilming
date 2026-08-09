@@ -66,6 +66,22 @@ class StudioAndSkillRoutingTest(unittest.TestCase):
         self.assertIn("/api/projects/open", html)
         self.assertIn("loadProjects", html)
 
+    def test_studio_html_switches_between_short_and_interactive_modes(self):
+        html = studio.render_studio_html()
+
+        self.assertIn('class="app-mode-switch"', html)
+        self.assertIn('href="http://127.0.0.1:8764/"', html)
+        self.assertIn('href="http://127.0.0.1:8790/"', html)
+        self.assertRegex(
+            html,
+            r'<a[^>]+href="http://127\.0\.0\.1:8764/"[^>]+aria-current="page"[^>]*>短剧模式</a>',
+        )
+        self.assertIn('>互动剧模式</a>', html)
+        self.assertRegex(
+            html,
+            r'@media \(max-width: 440px\)[\s\S]*?\.app-mode-switch\s*\{[^}]*position:\s*fixed;[^}]*top:\s*11px;[^}]*right:\s*10px;',
+        )
+
     def test_project_list_is_sorted_and_skips_broken_manifests(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

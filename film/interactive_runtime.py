@@ -1386,6 +1386,47 @@ RUNTIME_HTML = r"""<!doctype html>
       padding: 7vh 6vw 48px;
     }
 
+    .app-mode-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
+      border: 1px solid rgba(28,25,23,.1);
+      border-radius: 8px;
+      background: rgba(255,255,255,.82);
+      box-shadow: 0 10px 28px rgba(55,47,36,.08);
+      font: 700 12px/1 ui-sans-serif, system-ui, sans-serif;
+    }
+
+    .launcher-main > .app-mode-switch {
+      position: absolute;
+      top: 18px;
+      right: 24px;
+    }
+
+    .app-mode-switch a {
+      min-height: 30px;
+      display: inline-flex;
+      align-items: center;
+      padding: 0 11px;
+      border-radius: 5px;
+      color: #777067;
+      text-decoration: none;
+    }
+
+    .app-mode-switch a:hover { color: #28241f; background: rgba(28,25,23,.06); }
+    .app-mode-switch a[aria-current="page"] { color: #fff; background: #e87842; }
+
+    body.play-mode .app-mode-switch {
+      border-color: var(--line);
+      background: rgba(255,255,255,.04);
+      box-shadow: none;
+    }
+
+    body.play-mode .app-mode-switch a { color: var(--muted); }
+    body.play-mode .app-mode-switch a:hover { color: var(--text); background: rgba(255,255,255,.06); }
+    body.play-mode .app-mode-switch a[aria-current="page"] { color: #17120a; background: var(--gold); }
+
     .hero {
       width: min(760px, 100%);
       margin: 0 auto;
@@ -2026,7 +2067,9 @@ RUNTIME_HTML = r"""<!doctype html>
     }
 
     @media (max-width: 680px) {
-      .launcher-main { padding: 28px 14px 36px; }
+      .launcher-main { padding: 72px 14px 36px; }
+      .launcher-main > .app-mode-switch { top: 14px; right: 14px; }
+      .app-mode-switch a { min-height: 28px; padding: 0 9px; font-size: 11px; }
       .prompt-toolbar { align-items: stretch; flex-direction: column; }
       .generate-btn { width: 100%; border-radius: 14px; }
       .game-grid { grid-template-columns: 1fr; }
@@ -2052,6 +2095,10 @@ RUNTIME_HTML = r"""<!doctype html>
       </aside>
 
       <main class="launcher-main">
+        <nav class="app-mode-switch" aria-label="创作模式">
+          <a href="http://127.0.0.1:8764/">短剧模式</a>
+          <a href="http://127.0.0.1:8790/" aria-current="page">互动剧模式</a>
+        </nav>
         <section class="hero">
           <h1>Hi, I'm <span class="warm">Vibe Story</span></h1>
           <p class="hero-subtitle">输入一个故事想法，我会生成树状分支剧本并直接带你进入制作画布，再从公共设定开始逐段生成图片和视频。</p>
@@ -2116,6 +2163,10 @@ RUNTIME_HTML = r"""<!doctype html>
         </div>
       </div>
       <div class="actions">
+        <nav class="app-mode-switch" aria-label="创作模式">
+          <a href="http://127.0.0.1:8764/">短剧模式</a>
+          <a href="http://127.0.0.1:8790/" aria-current="page">互动剧模式</a>
+        </nav>
         <button id="back-launcher" class="ghost">返回首页</button>
         <button id="restart" class="ghost">重新开始</button>
         <button id="toggle-autoplay" class="ghost">自动推进：开</button>
