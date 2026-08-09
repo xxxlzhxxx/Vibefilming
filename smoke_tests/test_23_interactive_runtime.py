@@ -8,6 +8,26 @@ from film import workspace as ws
 
 
 class InteractiveRuntimeTest(unittest.TestCase):
+    def test_game_job_creates_project_shell_before_returning(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(ws, "PROJECTS_ROOT", root), patch.object(
+                interactive_runtime.threading.Thread,
+                "start",
+                lambda self: None,
+            ):
+                result = interactive_runtime._start_game_job(
+                    "午夜电梯每层都通往不同结局",
+                    "branching_cinema",
+                    "progress_shell",
+                )
+                manifest = ws.read_manifest("progress_shell")
+
+        self.assertEqual("progress_shell", result["project_id"])
+        self.assertEqual("progress_shell", manifest["project_id"])
+        self.assertEqual("午夜电梯每层都通往不同结局", manifest["brief"])
+        self.assertEqual("queued", manifest["phases"]["game_story"]["status"])
+
     def test_project_dir_rejects_paths_outside_projects_root(self):
         with TemporaryDirectory() as tmp:
             temp_root = Path(tmp)

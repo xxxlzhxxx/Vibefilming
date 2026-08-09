@@ -93,11 +93,38 @@ def _job_progress(job: dict[str, Any]) -> int:
     return int((complete / len(_JOB_STAGES)) * 100)
 
 
+def _ensure_game_project_shell(project_id: str, brief: str) -> Path:
+    from . import workspace as ws
+
+    project_dir = ws.project_path(project_id)
+    project_dir.mkdir(parents=True, exist_ok=True)
+    for subdir in ("logs", "game_framework", "assets", "game"):
+        (project_dir / subdir).mkdir(parents=True, exist_ok=True)
+    manifest_path = project_dir / "manifest.json"
+    if not manifest_path.is_file():
+        ws.write_manifest(project_id, {
+            "project_id": project_id,
+            "project_dir": str(project_dir),
+            "brief": brief,
+            "created_at": ws._now_str(),
+            "phases": {"game_story": {"status": "queued"}},
+            "budget": {
+                "max_seedance_calls": 0,
+                "seedance_used": 0,
+                "max_vlm_calls": 0,
+                "vlm_used": 0,
+            },
+            "entities": {},
+        })
+    return project_dir
+
+
 def _start_game_job(brief: str, template_id: str | None, project_id: str | None) -> dict[str, Any]:
     from . import workspace as ws
 
     if not project_id:
         project_id = f"{ws._safe_id(brief)}_{uuid.uuid4().hex[:6]}"
+    _ensure_game_project_shell(project_id, brief)
     job_id = f"game_{uuid.uuid4().hex}"
     job = {
         "schema": "vibefilming.interactive_game_job.v1",

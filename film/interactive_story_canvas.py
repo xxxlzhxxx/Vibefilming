@@ -1679,8 +1679,10 @@ def render_story_canvas_loading(
     .progress-copy { flex: 1; min-width: 180px; }
     .progress-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; }
     .progress-row span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .progress-track { height: 5px; margin-top: 7px; border-radius: 3px; overflow: hidden; background: #e8ebee; }
+    .progress-meta { flex: none; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11px; }
+    .progress-track { position: relative; height: 5px; margin-top: 7px; border-radius: 3px; overflow: hidden; background: #e8ebee; }
     .progress-bar { width: 0; height: 100%; background: var(--cyan); transition: width .28s ease; }
+    .progress-track.stage-active::after { content: ""; position: absolute; top: 0; bottom: 0; width: 18%; background: rgba(255,255,255,.58); animation: activity 1.25s ease-in-out infinite; }
     .status-pill { flex: none; min-width: 72px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; color: #087a94; background: #eff9fb; text-align: center; font-size: 11px; font-weight: 750; }
     .workspace { height: calc(100vh - 58px); display: grid; grid-template-columns: 258px minmax(0, 1fr) 286px; }
     .sidebar, .activity { min-width: 0; overflow: auto; background: var(--surface); }
@@ -1727,6 +1729,10 @@ def render_story_canvas_loading(
     .error-actions { display: flex; gap: 7px; margin-top: 10px; }
     .error-actions button, .error-actions a { min-height: 30px; display: inline-flex; align-items: center; padding: 0 9px; border: 1px solid #d7a2a2; border-radius: 5px; background: #fff; color: #7e2929; text-decoration: none; font-size: 10px; font-weight: 700; }
     @keyframes pulse { 0%, 100% { opacity: .48; } 50% { opacity: 1; } }
+    @keyframes activity { from { left: -20%; } to { left: 102%; } }
+    @media (prefers-reduced-motion: reduce) {
+      .progress-track.stage-active::after, .setting-preview, .node-media, .stage-item.running .stage-dot { animation: none; }
+    }
     @media (max-width: 980px) {
       .workspace { grid-template-columns: 220px minmax(0, 1fr); }
       .activity { display: none; }
@@ -1748,8 +1754,8 @@ def render_story_canvas_loading(
       <span id="project-label">__PROJECT_LABEL__</span>
     </div>
     <div class="progress-copy">
-      <div class="progress-row"><span id="message">正在理解你的创作意图</span><b id="percent">0%</b></div>
-      <div class="progress-track"><div id="progress" class="progress-bar"></div></div>
+      <div class="progress-row"><span id="message">正在理解你的创作意图</span><div class="progress-meta"><span id="elapsed">已用时 00:00</span><b id="percent">0%</b></div></div>
+      <div id="progress-track" class="progress-track"><div id="progress" class="progress-bar"></div></div>
     </div>
     <div id="status" class="status-pill">排队中</div>
   </header>
@@ -1801,6 +1807,23 @@ def render_story_canvas_loading(
     };
     let pollTimer = 0;
     let networkFailures = 0;
+    let currentJob = initialJob;
+    let activeStageKey = "";
+    let activeStageStartedAt = Date.now();
+
+    function updateElapsedTime() {
+      const nextStage = stageOrder.find(key => currentJob.stages?.[key]?.status === "running") || "";
+      if (nextStage !== activeStageKey) {
+        activeStageKey = nextStage;
+        activeStageStartedAt = Date.now();
+      }
+      const elapsedSeconds = Math.max(0, Math.floor((Date.now() - activeStageStartedAt) / 1000));
+      const minutes = String(Math.floor(elapsedSeconds / 60)).padStart(2, "0");
+      const seconds = String(elapsedSeconds % 60).padStart(2, "0");
+      const prefix = activeStageKey ? stageLabels[activeStageKey] : "已用时";
+      document.getElementById("elapsed").textContent = `${prefix} ${minutes}:${seconds}`;
+    }
+    const elapsedTimer = window.setInterval(updateElapsedTime, 1000);
 
     function stageProgress(job) {
       if (Number.isFinite(Number(job.progress))) return Math.max(0, Math.min(100, Number(job.progress)));
@@ -1814,6 +1837,7 @@ def render_story_canvas_loading(
       return active?.message || (job.status === "queued" ? "任务已排队，正在启动" : "正在生成剧情结构");
     }
     function setFailure(message) {
+      window.clearInterval(elapsedTimer);
       document.getElementById("status").textContent = "需要处理";
       document.getElementById("status").style.color = "var(--red)";
       document.getElementById("error-message").textContent = message || "生成失败，请检查任务日志后重试。";
@@ -1824,9 +1848,12 @@ def render_story_canvas_loading(
         setFailure("任务与当前项目不匹配，已停止读取任务状态。");
         return false;
       }
+      currentJob = job;
+      updateElapsedTime();
       const progress = stageProgress(job);
       document.getElementById("percent").textContent = `${progress}%`;
       document.getElementById("progress").style.width = `${progress}%`;
+      document.getElementById("progress-track").classList.toggle("stage-active", job.status === "running");
       document.getElementById("message").textContent = latestMessage(job);
       const statusLabels = {queued: "排队中", running: "生成中", succeeded: "已完成", failed: "生成失败"};
       document.getElementById("status").textContent = statusLabels[job.status] || job.status || "生成中";
@@ -1852,6 +1879,7 @@ def render_story_canvas_loading(
         return false;
       }
       if (job.status === "succeeded") {
+        window.clearInterval(elapsedTimer);
         window.location.replace(fullCanvasUrl);
         return false;
       }

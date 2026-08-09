@@ -31,11 +31,11 @@
 - Consumes: `_start_game_job(brief, template_id, project_id)` and the persisted job JSON returned by `/api/jobs/<job_id>`.
 - Produces: `_ensure_game_project_shell(project_id, brief) -> Path` and a loading page with `updateElapsedTime()` driven by the active stage.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 Add tests that call `_start_game_job` with `threading.Thread.start` patched and assert the project manifest exists before the function returns. Extend loading-page assertions for `updateElapsedTime`, `elapsed`, `stage-active`, the 1200 ms poll, and `window.location.replace(fullCanvasUrl)`.
 
-- [ ] **Step 2: Run focused tests and verify RED**
+- [x] **Step 2: Run focused tests and verify RED**
 
 ```bash
 .venv/bin/python -m unittest smoke_tests.test_23_interactive_runtime.InteractiveRuntimeTest.test_game_job_creates_project_shell_before_returning smoke_tests.test_25_interactive_story_canvas.InteractiveStoryCanvasTest.test_loading_canvas_polls_project_job_and_replaces_on_success
@@ -43,15 +43,15 @@ Add tests that call `_start_game_job` with `threading.Thread.start` patched and 
 
 Expected: FAIL because project setup still happens only inside the background worker and the elapsed-time UI does not exist.
 
-- [ ] **Step 3: Implement synchronous project shell creation**
+- [x] **Step 3: Implement synchronous project shell creation**
 
 Add `_ensure_game_project_shell` that creates the project directory, required subdirectories, and a minimal manifest only when no manifest exists. Call it before writing and returning the job. Let `create_agent_game_project` reuse that shell without overwriting its project identity.
 
-- [ ] **Step 4: Implement continuous loading feedback**
+- [x] **Step 4: Implement continuous loading feedback**
 
 Add an elapsed-time element and an activity stripe to the loading canvas. Track the current running stage and update the copy once per second with truthful elapsed time while the existing 1.2-second job poll updates real stage states. Stop the timer on success or failure.
 
-- [ ] **Step 5: Run focused tests and verify GREEN**
+- [x] **Step 5: Run focused tests and verify GREEN**
 
 Run the command from Step 2. Expected: PASS.
 

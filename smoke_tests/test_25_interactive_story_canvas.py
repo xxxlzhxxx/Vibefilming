@@ -1163,6 +1163,11 @@ class InteractiveStoryCanvasTest(unittest.TestCase):
         self.assertIn("剧情节点", html)
         self.assertIn("networkFailures", html)
         self.assertIn("window.setTimeout(poll", html)
+        self.assertIn('id="elapsed"', html)
+        self.assertIn("updateElapsedTime", html)
+        self.assertIn("stage-active", html)
+        self.assertIn("window.setInterval(updateElapsedTime, 1000)", html)
+        self.assertIn("window.location.replace(fullCanvasUrl)", html)
 
     def test_canvas_normalizes_untrusted_duration_before_rendering(self):
         from film import interactive_story_canvas as canvas
