@@ -55,7 +55,7 @@ Add an elapsed-time element and an activity stripe to the loading canvas. Track 
 
 Run the command from Step 2. Expected: PASS.
 
-- [ ] **Step 6: Commit Task 1**
+- [x] **Step 6: Commit Task 1**
 
 ```bash
 git add film/interactive_runtime.py film/interactive_story_canvas.py smoke_tests/test_23_interactive_runtime.py smoke_tests/test_25_interactive_story_canvas.py
@@ -74,11 +74,11 @@ git commit -m "feat: show continuous story generation progress"
 - Consumes: a project directory containing optional `story_graph.json`, `asset_manifest.json`, and image files.
 - Produces: `_project_cover(project_id) -> dict[str, str]` with `{cover_url, cover_source}` and corresponding fields in `/api/library` entries.
 
-- [ ] **Step 1: Write failing cover tests**
+- [x] **Step 1: Write failing cover tests**
 
 Create temporary projects that cover these cases: start-node poster wins; another node poster is the fallback; common image is the next fallback; missing, corrupt, absolute-external, and parent-traversal paths return empty cover fields. Assert runtime HTML contains `game-cover`, a real `<img>`, `onerror`, `aspect-ratio`, and no per-card decorative inline gradient.
 
-- [ ] **Step 2: Run focused tests and verify RED**
+- [x] **Step 2: Run focused tests and verify RED**
 
 ```bash
 .venv/bin/python -m unittest smoke_tests.test_23_interactive_runtime.InteractiveRuntimeTest.test_project_cover_prefers_start_node_poster smoke_tests.test_23_interactive_runtime.InteractiveRuntimeTest.test_project_cover_rejects_invalid_or_missing_media smoke_tests.test_23_interactive_runtime.InteractiveRuntimeTest.test_runtime_library_renders_visual_covers
@@ -86,19 +86,19 @@ Create temporary projects that cover these cases: start-node poster wins; anothe
 
 Expected: FAIL because `_project_cover` and image-backed cards do not exist.
 
-- [ ] **Step 3: Implement bounded cover discovery**
+- [x] **Step 3: Implement bounded cover discovery**
 
 Resolve relative candidates against `ws.project_dir(project_id)`, reject paths outside the project, require an existing image extension, and return a URL under `/project/<encoded-project>/<encoded-relative-path>`. Catch malformed project JSON and return empty fields.
 
-- [ ] **Step 4: Add cover metadata to Library API**
+- [x] **Step 4: Add cover metadata to Library API**
 
 Merge `_project_cover(item["project_id"])` into each interactive game entry. Do not mutate manifests or generate files.
 
-- [ ] **Step 5: Render image-backed cards**
+- [x] **Step 5: Render image-backed cards**
 
 Replace inline gradients with a stable `.game-cover` media layer, `<img loading="lazy">` for valid URLs, a visual fallback layer for empty or failed images, and a bottom metadata overlay. Keep cards at a fixed aspect ratio and switch to one column below 680 px.
 
-- [ ] **Step 6: Run focused tests and verify GREEN**
+- [x] **Step 6: Run focused tests and verify GREEN**
 
 Run the command from Step 2. Expected: PASS.
 

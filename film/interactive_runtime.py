@@ -714,6 +714,124 @@ def _build_project_runtime_package(project_id: str) -> dict[str, Any]:
     return package
 
 
+_COVER_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def _project_cover(project_id: str) -> dict[str, str]:
+    from . import workspace as ws
+
+    empty = {"cover_url": "", "cover_source": ""}
+    try:
+        project_dir = ws.project_dir(project_id).resolve()
+    except (FileNotFoundError, ValueError):
+        return empty
+
+    def read_object(name: str) -> dict[str, Any]:
+        try:
+            value = json.loads((project_dir / name).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    story = read_object("story_graph.json")
+    assets = read_object("asset_manifest.json")
+    node_assets = assets.get("nodes") if isinstance(assets.get("nodes"), dict) else {}
+    common_assets = assets.get("common_assets") if isinstance(assets.get("common_assets"), dict) else {}
+    candidates: list[tuple[Any, str]] = []
+    seen_nodes: set[str] = set()
+    start_node = str(story.get("start_node") or "")
+    if start_node and isinstance(node_assets.get(start_node), dict):
+        candidates.append((node_assets[start_node].get("poster"), "start_node"))
+        seen_nodes.add(start_node)
+    story_nodes = story.get("nodes") if isinstance(story.get("nodes"), dict) else {}
+    for node_id in [*story_nodes, *node_assets]:
+        if node_id in seen_nodes:
+            continue
+        seen_nodes.add(node_id)
+        item = node_assets.get(node_id)
+        if isinstance(item, dict):
+            candidates.append((item.get("poster"), "story_node"))
+    for item in common_assets.values():
+        if isinstance(item, dict):
+            candidates.append((item.get("image"), "common_asset"))
+
+    checked: set[Path] = set()
+
+    def resolve_candidate(value: Any) -> Path | None:
+        if not value:
+            return None
+        raw_path = Path(str(value))
+        target = raw_path.resolve() if raw_path.is_absolute() else (project_dir / raw_path).resolve()
+        if target in checked:
+            return None
+        checked.add(target)
+        if project_dir != target and project_dir not in target.parents:
+            return None
+        if target.suffix.lower() not in _COVER_IMAGE_SUFFIXES or not target.is_file():
+            return None
+        return target
+
+    for value, source in candidates:
+        target = resolve_candidate(value)
+        if target is None:
+            continue
+        relative = target.relative_to(project_dir).as_posix()
+        return {
+            "cover_url": f"/project/{quote(project_id, safe='')}/{quote(relative, safe='/')}",
+            "cover_source": source,
+        }
+
+    try:
+        project_images = sorted(
+            path for path in project_dir.rglob("*")
+            if path.is_file() and path.suffix.lower() in _COVER_IMAGE_SUFFIXES
+        )
+    except OSError:
+        return empty
+    for path in project_images:
+        target = resolve_candidate(path)
+        if target is None:
+            continue
+        relative = target.relative_to(project_dir).as_posix()
+        return {
+            "cover_url": f"/project/{quote(project_id, safe='')}/{quote(relative, safe='/')}",
+            "cover_source": "project_asset",
+        }
+    return empty
+
+
+def _library_games() -> list[dict[str, Any]]:
+    from . import workspace as ws
+
+    games: list[dict[str, Any]] = []
+    for item in ws.list_projects(limit=50):
+        try:
+            manifest = ws.read_manifest(item["project_id"])
+        except Exception:
+            continue
+        game = manifest.get("interactive_game")
+        if not isinstance(game, dict):
+            continue
+        games.append({
+            "project_id": item["project_id"],
+            "brief": item.get("brief", ""),
+            "updated_at": item.get("updated_at", ""),
+            "story_graph_path": game.get("story_graph_path", ""),
+            "template_path": game.get("template_path", ""),
+            "asset_manifest_path": game.get("asset_manifest_path", ""),
+            "template_id": game.get("template_id", ""),
+            "framework_entry": game.get("framework_entry", ""),
+            "canvas_path": game.get("canvas_path", ""),
+            "asset_generation": game.get("asset_generation", ""),
+            **_project_cover(item["project_id"]),
+            **InteractiveRuntimeHandler._game_urls(
+                item["project_id"],
+                str(game.get("template_id") or ""),
+            ),
+        })
+    return games
+
+
 def _guess_media_type(path: Path) -> str:
     content_type, _ = mimetypes.guess_type(str(path))
     return content_type or "application/octet-stream"
@@ -851,30 +969,7 @@ class InteractiveRuntimeHandler(BaseHTTPRequestHandler):
             return
         if route == "/api/library":
             try:
-                from . import workspace as ws
-
-                games = []
-                for item in ws.list_projects(limit=50):
-                    try:
-                        manifest = ws.read_manifest(item["project_id"])
-                    except Exception:
-                        continue
-                    game = manifest.get("interactive_game")
-                    if isinstance(game, dict):
-                        games.append({
-                            "project_id": item["project_id"],
-                            "brief": item.get("brief", ""),
-                            "updated_at": item.get("updated_at", ""),
-                            "story_graph_path": game.get("story_graph_path", ""),
-                            "template_path": game.get("template_path", ""),
-                            "asset_manifest_path": game.get("asset_manifest_path", ""),
-                            "template_id": game.get("template_id", ""),
-                            "framework_entry": game.get("framework_entry", ""),
-                            "canvas_path": game.get("canvas_path", ""),
-                            "asset_generation": game.get("asset_generation", ""),
-                            **self._game_urls(item["project_id"], str(game.get("template_id") or "")),
-                        })
-                self._send_json({"games": games})
+                self._send_json({"games": _library_games()})
             except Exception as exc:
                 self._send_json({"error": str(exc)}, 500)
             return
@@ -1439,26 +1534,35 @@ RUNTIME_HTML = r"""<!doctype html>
     }
 
     .game-card {
-      min-height: 172px;
-      display: flex;
-      flex-direction: column;
-      justify-content: flex-end;
-      gap: 8px;
-      padding: 14px;
+      position: relative;
+      min-width: 0;
+      aspect-ratio: 4 / 3;
+      display: block;
+      padding: 0;
       border: 1px solid rgba(28,25,23,.08);
-      border-radius: 20px;
+      border-radius: 8px;
       color: #fff;
       cursor: pointer;
       overflow: hidden;
-      background:
-        linear-gradient(180deg, transparent 0%, rgba(0,0,0,.72) 100%),
-        radial-gradient(circle at 30% 20%, rgba(255,255,255,.55), transparent 18%),
-        linear-gradient(135deg, #e87842, #2d5a70);
+      background: #2c3236;
       box-shadow: 0 18px 50px rgba(55,47,36,.12);
+      text-align: left;
+      transition: transform .16s ease, box-shadow .16s ease;
     }
 
-    .game-card strong { font: 850 15px/1.25 ui-sans-serif, system-ui, sans-serif; }
-    .game-card span { opacity: .82; font: 12px/1.35 ui-sans-serif, system-ui, sans-serif; }
+    .game-card:hover { transform: translateY(-2px); box-shadow: 0 22px 54px rgba(55,47,36,.18); }
+    .game-cover { position: absolute; inset: 0; overflow: hidden; background: #343a3e; }
+    .game-cover-image { width: 100%; height: 100%; display: block; object-fit: cover; }
+    .game-cover-fallback { position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden; background: #363d41; color: rgba(255,255,255,.82); }
+    .game-cover-fallback::before, .game-cover-fallback::after { content: ""; position: absolute; border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.05); }
+    .game-cover-fallback::before { width: 58%; height: 44%; left: 10%; top: 14%; transform: rotate(-7deg); }
+    .game-cover-fallback::after { width: 48%; height: 38%; right: 9%; bottom: 16%; transform: rotate(8deg); }
+    .game-cover-fallback span { position: relative; z-index: 1; width: 42px; height: 42px; display: grid; place-items: center; border: 1px solid rgba(255,255,255,.38); border-radius: 50%; font: 800 13px/1 ui-sans-serif, system-ui, sans-serif; }
+    .game-cover.cover-missing .game-cover-image { display: none; }
+    .game-card-copy { position: absolute; z-index: 2; left: 0; right: 0; bottom: 0; display: grid; gap: 5px; padding: 38px 12px 11px; background: linear-gradient(180deg, transparent, rgba(12,14,15,.88) 48%); }
+    .game-card-copy strong { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font: 800 14px/1.3 ui-sans-serif, system-ui, sans-serif; }
+    .game-card-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: rgba(255,255,255,.78); font: 10px/1.3 ui-sans-serif, system-ui, sans-serif; }
+    .game-card-meta span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     .status-line {
       min-height: 20px;
@@ -2384,14 +2488,16 @@ RUNTIME_HTML = r"""<!doctype html>
       if (data.error) throw new Error(data.error);
       const games = data.games || [];
       $("library-status").textContent = games.length ? `${games.length} games` : "No games yet";
-      const cards = games.map((game, index) => `
-        <button class="game-card" data-project="${game.project_id}" style="background:
-          linear-gradient(180deg, transparent 0%, rgba(0,0,0,.72) 100%),
-          radial-gradient(circle at ${30 + (index % 4) * 13}% 18%, rgba(255,255,255,.48), transparent 18%),
-          linear-gradient(135deg, ${["#e87842", "#5577c6", "#2d8f7a", "#8b5ac8"][index % 4]}, ${["#2d5a70", "#25304f", "#5f4b2f", "#362747"][index % 4]});">
-          <span>@${game.project_id}</span>
-          <strong>${game.brief || game.project_id}</strong>
-          <span>${game.template_id || "template"} / ${game.asset_generation || "pending"} assets</span>
+      const cards = games.map((game) => `
+        <button class="game-card" data-project="${escapeHtml(game.project_id)}">
+          <div class="game-cover">
+            <div class="game-cover-fallback" aria-hidden="true"><span>VF</span></div>
+            ${game.cover_url ? `<img class="game-cover-image" data-cover-image src="${escapeHtml(game.cover_url)}" alt="" loading="lazy">` : ""}
+          </div>
+          <span class="game-card-copy">
+            <strong>${escapeHtml(game.brief || game.project_id)}</strong>
+            <span class="game-card-meta"><span>${escapeHtml(game.updated_at || game.project_id)}</span><span>${escapeHtml(game.asset_generation || "pending")}</span></span>
+          </span>
         </button>
       `).join("");
       $("game-grid").innerHTML = cards || `<div class="sidebar-game">输入一个想法，生成第一个游戏。</div>`;
@@ -2400,6 +2506,9 @@ RUNTIME_HTML = r"""<!doctype html>
       `).join("") || `<div class="sidebar-game">No games</div>`;
       document.querySelectorAll("[data-project]").forEach((el) => {
         el.addEventListener("click", () => openGame(el.dataset.project));
+      });
+      document.querySelectorAll("[data-cover-image]").forEach((image) => {
+        image.onerror = () => image.closest(".game-cover")?.classList.add("cover-missing");
       });
     }
 

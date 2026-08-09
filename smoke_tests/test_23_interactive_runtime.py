@@ -1,3 +1,4 @@
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,6 +9,113 @@ from film import workspace as ws
 
 
 class InteractiveRuntimeTest(unittest.TestCase):
+    def _write_cover_project(self, root: Path, project_id: str = "cover_project") -> Path:
+        project_dir = root / project_id
+        (project_dir / "shots").mkdir(parents=True)
+        (project_dir / "common").mkdir()
+        manifest = {
+            "project_id": project_id,
+            "brief": "雨夜车站的分支谜案",
+            "interactive_game": {
+                "template_id": "branching_cinema_v1",
+                "asset_generation": "done",
+            },
+        }
+        story = {
+            "start_node": "opening",
+            "nodes": {"opening": {}, "ending": {}},
+        }
+        assets = {
+            "nodes": {
+                "opening": {"poster": "shots/opening.png"},
+                "ending": {"poster": "shots/ending.png"},
+            },
+            "common_assets": {
+                "style:visual": {"image": "common/style.png"},
+            },
+        }
+        for name, payload in (
+            ("manifest.json", manifest),
+            ("story_graph.json", story),
+            ("asset_manifest.json", assets),
+        ):
+            (project_dir / name).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        (project_dir / "shots" / "opening.png").write_bytes(b"opening")
+        (project_dir / "shots" / "ending.png").write_bytes(b"ending")
+        (project_dir / "common" / "style.png").write_bytes(b"style")
+        return project_dir
+
+    def test_project_cover_prefers_start_node_poster(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_cover_project(root)
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                cover = interactive_runtime._project_cover("cover_project")
+                games = interactive_runtime._library_games()
+
+        self.assertEqual("/project/cover_project/shots/opening.png", cover["cover_url"])
+        self.assertEqual("start_node", cover["cover_source"])
+        self.assertEqual(cover, {key: games[0][key] for key in cover})
+
+    def test_project_cover_falls_back_to_common_asset(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_cover_project(root)
+            assets_path = project_dir / "asset_manifest.json"
+            assets = json.loads(assets_path.read_text(encoding="utf-8"))
+            for node in assets["nodes"].values():
+                node["poster"] = ""
+            assets_path.write_text(json.dumps(assets), encoding="utf-8")
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                cover = interactive_runtime._project_cover("cover_project")
+
+        self.assertEqual("/project/cover_project/common/style.png", cover["cover_url"])
+        self.assertEqual("common_asset", cover["cover_source"])
+
+    def test_project_cover_rejects_invalid_or_missing_media(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = self._write_cover_project(root)
+            outside = root / "outside.png"
+            outside.write_bytes(b"outside")
+            story_path = project_dir / "story_graph.json"
+            assets_path = project_dir / "asset_manifest.json"
+            story = json.loads(story_path.read_text(encoding="utf-8"))
+            story["start_node"] = "opening"
+            story_path.write_text(json.dumps(story), encoding="utf-8")
+            for image in project_dir.rglob("*.png"):
+                image.unlink()
+
+            invalid_values = ("../outside.png", str(outside), "shots/missing.png", "shots/not-image.txt")
+            for value in invalid_values:
+                assets = {
+                    "nodes": {"opening": {"poster": value}},
+                    "common_assets": {},
+                }
+                assets_path.write_text(json.dumps(assets), encoding="utf-8")
+                with self.subTest(value=value), patch.object(ws, "PROJECTS_ROOT", root):
+                    self.assertEqual(
+                        {"cover_url": "", "cover_source": ""},
+                        interactive_runtime._project_cover("cover_project"),
+                    )
+
+            assets_path.write_text("{broken", encoding="utf-8")
+            with patch.object(ws, "PROJECTS_ROOT", root):
+                self.assertEqual(
+                    {"cover_url": "", "cover_source": ""},
+                    interactive_runtime._project_cover("cover_project"),
+                )
+
+    def test_runtime_library_renders_visual_covers(self):
+        html = interactive_runtime.render_runtime_html()
+
+        self.assertIn('class="game-cover"', html)
+        self.assertIn('class="game-cover-image"', html)
+        self.assertIn('loading="lazy"', html)
+        self.assertIn("image.onerror", html)
+        self.assertIn("aspect-ratio", html)
+        self.assertNotIn("radial-gradient(circle at ${30 +", html)
+
     def test_game_job_creates_project_shell_before_returning(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
