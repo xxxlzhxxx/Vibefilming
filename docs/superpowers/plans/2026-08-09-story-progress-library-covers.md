@@ -102,7 +102,7 @@ Replace inline gradients with a stable `.game-cover` media layer, `<img loading=
 
 Run the command from Step 2. Expected: PASS.
 
-- [ ] **Step 7: Commit Task 2**
+- [x] **Step 7: Commit Task 2**
 
 ```bash
 git add film/interactive_runtime.py smoke_tests/test_23_interactive_runtime.py
@@ -120,7 +120,7 @@ git commit -m "feat: add covers to game library"
 - Consumes: completed progress and Library behavior.
 - Produces: a verified local service at `http://127.0.0.1:8790/`.
 
-- [ ] **Step 1: Run complete automated verification**
+- [x] **Step 1: Run complete automated verification**
 
 ```bash
 .venv/bin/python -m unittest discover -s smoke_tests -p 'test_*.py'
@@ -129,14 +129,14 @@ node --check film/codex_game_agent_runner.mjs
 git diff --check
 ```
 
-- [ ] **Step 2: Restart and verify the local service**
+- [x] **Step 2: Restart and verify the local service**
 
 Restart `com.codex.vibefilming8790` with `/Users/bytedance/.codex/llm/ark.env` loaded. Verify `/`, `/api/library`, and an existing story canvas return HTTP 200.
 
-- [ ] **Step 3: Verify desktop and mobile UI**
+- [x] **Step 3: Verify desktop and mobile UI**
 
 Inspect the launcher at desktop and 390×844 viewports. Confirm each Library card has a visible media region, real generated posters appear where available, fallback covers appear where unavailable, text does not overflow, and the page has no horizontal overflow or console errors. Verify the loading page with a persisted nonterminal fixture without invoking a model.
 
-- [ ] **Step 4: Record completion and commit**
+- [x] **Step 4: Record completion and commit**
 
 Mark every checkbox complete and commit this plan.
